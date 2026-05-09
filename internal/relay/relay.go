@@ -1,0 +1,235 @@
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/itproject-dev/trancode/internal/proto"
+)
+
+type Config struct {
+	ServerURL     string
+	SiteID        string
+	Token         string
+	TLSSkipVerify bool
+}
+
+type activeStream struct {
+	reader *StreamReader
+	params *CodecParams
+}
+
+type Relay struct {
+	cfg     Config
+	rtpCh   chan rtpMsg
+	readers []*StreamReader
+	streams []activeStream
+	mu      sync.Mutex
+}
+
+func New(cfg Config) *Relay {
+	return &Relay{
+		cfg:   cfg,
+		rtpCh: make(chan rtpMsg, 1024),
+	}
+}
+
+func (r *Relay) Run(ctx context.Context) error {
+	cameras, err := r.fetchCameras()
+	if err != nil {
+		return fmt.Errorf("fetch cameras: %w", err)
+	}
+	if len(cameras) == 0 {
+		return fmt.Errorf("no cameras found for site %s", r.cfg.SiteID)
+	}
+	log.Printf("relay: fetched %d cameras for site %s", len(cameras), r.cfg.SiteID)
+
+	idx := uint8(0)
+	for _, cam := range cameras {
+		for _, st := range []struct {
+			stream  string
+			rtspURL string
+		}{
+			{"main", cam.MainURL},
+			{"sub", cam.SubURL},
+		} {
+			if st.rtspURL == "" {
+				continue
+			}
+			sr := NewStreamReader(cam.ID, st.stream, st.rtspURL, idx, r.rtpCh)
+			cp, err := sr.Start()
+			if err != nil {
+				log.Printf("relay: failed to start %s/%s: %v", cam.ID, st.stream, err)
+				continue
+			}
+			r.mu.Lock()
+			r.readers = append(r.readers, sr)
+			r.streams = append(r.streams, activeStream{reader: sr, params: cp})
+			r.mu.Unlock()
+			idx++
+		}
+	}
+
+	if len(r.streams) == 0 {
+		return fmt.Errorf("no streams could be started")
+	}
+
+	go func() {
+		<-ctx.Done()
+		r.mu.Lock()
+		for _, sr := range r.readers {
+			sr.Stop()
+		}
+		r.mu.Unlock()
+	}()
+
+	attempt := 0
+	for {
+		err := r.connectAndStream(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		attempt++
+		delay := time.Duration(math.Min(float64(time.Second)*math.Pow(2, float64(attempt)), float64(30*time.Second)))
+		log.Printf("relay: WS disconnected (%v), reconnecting in %v (attempt %d)", err, delay, attempt)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (r *Relay) connectAndStream(ctx context.Context) error {
+	dialer := websocket.Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: r.cfg.TLSSkipVerify},
+	}
+	headers := http.Header{}
+	if r.cfg.Token != "" {
+		headers.Set("Authorization", "Bearer "+r.cfg.Token)
+	}
+
+	wsURL := r.cfg.ServerURL + "/ws/ingest"
+	conn, _, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		return fmt.Errorf("WS dial: %w", err)
+	}
+	defer conn.Close()
+
+	hello, _ := json.Marshal(proto.HelloMsg{Type: "hello", SiteID: r.cfg.SiteID})
+	if err := conn.WriteMessage(websocket.TextMessage, hello); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+
+	_, ackMsg, err := conn.ReadMessage()
+	if err != nil {
+		return fmt.Errorf("read hello_ack: %w", err)
+	}
+	var ack struct{ Type string `json:"type"` }
+	if err := json.Unmarshal(ackMsg, &ack); err != nil || ack.Type != "hello_ack" {
+		return fmt.Errorf("unexpected ack: %s", string(ackMsg))
+	}
+	log.Printf("relay: connected to server, site=%s", r.cfg.SiteID)
+
+	r.mu.Lock()
+	streams := make([]activeStream, len(r.streams))
+	copy(streams, r.streams)
+	r.mu.Unlock()
+
+	for _, s := range streams {
+		msg := proto.StreamStartMsg{
+			Type:     "stream_start",
+			Index:    s.reader.index,
+			CameraID: s.reader.cameraID,
+			Stream:   s.reader.stream,
+			Codec:    s.params.Codec,
+		}
+		if len(s.params.SPS) > 0 {
+			msg.SPS = base64.StdEncoding.EncodeToString(s.params.SPS)
+		}
+		if len(s.params.PPS) > 0 {
+			msg.PPS = base64.StdEncoding.EncodeToString(s.params.PPS)
+		}
+		if len(s.params.VPS) > 0 {
+			msg.VPS = base64.StdEncoding.EncodeToString(s.params.VPS)
+		}
+		data, _ := json.Marshal(msg)
+		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			return fmt.Errorf("send stream_start: %w", err)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg, ok := <-r.rtpCh:
+			if !ok {
+				return nil
+			}
+			buf := make([]byte, 1+len(msg.data))
+			buf[0] = msg.index
+			copy(buf[1:], msg.data)
+			if err := conn.WriteMessage(websocket.BinaryMessage, buf); err != nil {
+				return fmt.Errorf("WS write: %w", err)
+			}
+		}
+	}
+}
+
+func (r *Relay) fetchCameras() ([]*proto.Camera, error) {
+	httpURL := wsToHTTP(r.cfg.ServerURL)
+	url := fmt.Sprintf("%s/api/cameras?site_id=%s", httpURL, r.cfg.SiteID)
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: r.cfg.TLSSkipVerify},
+		},
+	}
+
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.cfg.Token)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("API returned %d: %s", resp.StatusCode, string(body))
+	}
+
+	var cameras []*proto.Camera
+	if err := json.NewDecoder(resp.Body).Decode(&cameras); err != nil {
+		return nil, err
+	}
+	return cameras, nil
+}
+
+func wsToHTTP(wsURL string) string {
+	if len(wsURL) > 3 && wsURL[:4] == "wss:" {
+		return "https:" + wsURL[4:]
+	}
+	if len(wsURL) > 2 && wsURL[:3] == "ws:" {
+		return "http:" + wsURL[3:]
+	}
+	return wsURL
+}
