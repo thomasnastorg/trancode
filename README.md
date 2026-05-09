@@ -1,93 +1,146 @@
-# trancode
+# Trancode
 
+Pipeline de streaming video Go : Pi 5 → Serveur. Remplace mediamtx/ffmpeg/mediasoup par un systeme maitrise de bout en bout.
 
-
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Architecture
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.itproject.fr/itproject_dev/trancode.git
-git branch -M main
-git push -uf origin main
+Cameras IP (RTSP)
+      |
+      v
++--------------+     wss:// (1 connexion multiplexee)     +---------------+
+|   Pi Relay   | -----------------------------------------|    Serveur    |
+|              |   [1B index][RTP brut]                    |               |
+| 2 streams/cam|                                          | Ingest + API  |
+| (main + sub) |                                          | Watch fanout  |
++--------------+                                          +-------+-------+
+                                                                  | wss://
+                                                                  v
+                                                          +---------------+
+                                                          |  Consumers    |
+                                                          | ffplay, app   |
+                                                          +---------------+
 ```
 
-## Integrate with your tools
+- **Dual stream** : chaque camera expose main (1080p/4K, H.265) + sub (720p, H.264). Les deux sont streames.
+- **Auto-detection codec** : le relay detecte H.264/H.265 depuis le SDP RTSP (pas de config manuelle).
+- **Passthrough** : zero re-encodage, les paquets RTP traversent le serveur tels quels. Chiffre (TLS), latence minimale.
 
-* [Set up project integrations](https://gitlab.itproject.fr/itproject_dev/trancode/-/settings/integrations)
+## Composants
 
-## Collaborate with your team
+| Binaire | Role |
+|---------|------|
+| `cmd/server` | Serveur central : API REST, WS ingest, WS watch, fichiers Annex-B |
+| `cmd/relay` | Relay Pi : pull RTSP, forward RTP sur WSS multiplexe |
+| `cmd/consumer` | Consumer CLI : WS -> depacketize -> Annex-B -> stdout (pipe ffplay) |
+| `cmd/bench` | Bench latence WS RTT (p50/p95/p99/jitter) |
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## Demarrage rapide
 
-## Test and Deploy
+### 1. Serveur
 
-Use the built-in continuous integration in GitLab.
+```bash
+# Generer cert TLS dev
+mkdir -p certs
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+  -keyout certs/key.pem -out certs/cert.pem -days 365 -nodes \
+  -subj "/CN=trancode-dev"
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+# Lancer
+go run ./cmd/server --addr :8443 --token secret --output-dir ./output \
+  --tls-cert certs/cert.pem --tls-key certs/key.pem
+```
 
-***
+Ou avec Docker :
+```bash
+AUTH_TOKEN=secret docker compose up
+```
 
-# Editing this README
+### 2. Enregistrer une camera
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+curl -k -X POST https://localhost:8443/api/cameras \
+  -H "Authorization: Bearer secret" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "cam1",
+    "name": "Entree",
+    "site_id": "maison1",
+    "main_url": "rtsp://user:pass@192.168.1.10/Streaming/Channels/101",
+    "sub_url": "rtsp://user:pass@192.168.1.10/Streaming/Channels/102"
+  }'
+```
 
-## Suggestions for a good README
+### 3. Relay (Pi 5)
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```bash
+go run ./cmd/relay \
+  --server wss://serveur:8443 \
+  --site-id maison1 \
+  --token secret \
+  --tls-skip-verify
+```
 
-## Name
-Choose a self-explaining name for your project.
+### 4. Regarder un flux live
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+```bash
+# Sub-stream H.264
+go run ./cmd/consumer --server wss://serveur:8443 --camera cam1 --stream sub \
+  --token secret --tls-skip-verify | ffplay -f h264 -probesize 32 -analyzeduration 0 -
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+# Main stream H.265
+go run ./cmd/consumer --server wss://serveur:8443 --camera cam1 --stream main \
+  --token secret --tls-skip-verify | ffplay -f hevc -probesize 32 -analyzeduration 0 -
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+### 5. Bench latence WS
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```bash
+go run ./cmd/bench --server wss://serveur:8443 --count 1000 --tls-skip-verify
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## API REST
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+| Methode | Path | Description |
+|---------|------|-------------|
+| `POST` | `/api/cameras` | Enregistre une camera |
+| `GET` | `/api/cameras` | Liste les cameras (`?site_id=` pour filtrer) |
+| `GET` | `/api/cameras/{id}` | Detail d'une camera |
+| `DELETE` | `/api/cameras/{id}` | Supprime une camera |
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+Auth : `Authorization: Bearer {token}`
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+## Protocole WebSocket
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+### Ingest (relay -> serveur)
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+- **1 connexion** par relay, multiplexee par index (1 byte)
+- Messages texte : `hello`, `stream_start`, `stream_stop`
+- Messages binaires : `[index][paquet RTP]`
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+### Watch (serveur -> consumer)
 
-## License
-For open source projects, say how it is licensed.
+- `GET /ws/watch/{camera_id}/{stream}` (main ou sub)
+- Message init : `stream_info` JSON (codec, SPS/PPS/VPS)
+- Messages binaires : paquets RTP bruts (passthrough)
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## Dependances
+
+- [gortsplib v5](https://github.com/bluenviron/gortsplib) -- Client RTSP
+- [gorilla/websocket](https://github.com/gorilla/websocket) -- WebSocket
+- [pion/rtp](https://github.com/pion/rtp) -- Parsing/depacketizing RTP
+
+## Structure
+
+```
+cmd/
+  server/       Serveur central
+  relay/        Relay Pi
+  consumer/     Consumer CLI (stdout -> ffplay)
+  bench/        Bench latence WS
+  wstest/       Test d'integration WS
+internal/
+  proto/        Types partages (Camera, messages WS)
+  server/       Store, API, ingest, watch, registry
+  relay/        StreamReader RTSP, orchestrateur relay
+```

@@ -1,0 +1,46 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/itproject-dev/trancode/internal/relay"
+)
+
+func main() {
+	serverURL := flag.String("server", "wss://localhost:8443", "server WebSocket URL")
+	siteID := flag.String("site-id", "", "site identifier")
+	token := flag.String("token", "", "auth bearer token")
+	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification")
+	flag.Parse()
+
+	if *siteID == "" {
+		log.Fatal("--site-id is required")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		log.Println("relay: shutting down...")
+		cancel()
+	}()
+
+	r := relay.New(relay.Config{
+		ServerURL:     *serverURL,
+		SiteID:        *siteID,
+		Token:         *token,
+		TLSSkipVerify: *tlsSkipVerify,
+	})
+
+	if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+		log.Fatalf("relay: %v", err)
+	}
+}
