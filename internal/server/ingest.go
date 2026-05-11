@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/gorilla/websocket"
+	"github.com/itproject-dev/trancode/internal/transcoder"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 )
@@ -19,6 +20,7 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
 var startCode = []byte{0x00, 0x00, 0x00, 0x01}
@@ -32,6 +34,7 @@ type streamState struct {
 	file     *bufio.Writer
 	fd       *os.File
 	key      StreamKey
+	tc       *transcoder.Transcoder
 }
 
 func writeNALU(w io.Writer, nalu []byte) error {
@@ -174,16 +177,51 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			writeNALU(bw, ppsBytes)
 		}
 
-		s.registry.Register(&StreamInfo{
-			Key:   st.key,
-			Codec: ss.Codec,
-			SPS:   spsBytes,
-			PPS:   ppsBytes,
-			VPS:   vpsBytes,
-		})
+		isH265 := ss.Codec == "h265" || ss.Codec == "hevc"
+
+		// Register the WebRTC track. H.264 passthrough for camera-produced
+		// streams (works with browser hardware decoders). VP8 for the
+		// transcoded path — H.264 forces exact SPS-to-SDP matching that
+		// hardware decoders enforce; VP8 has no such negotiation.
+		trackCodec := "h264"
+		if isH265 {
+			trackCodec = "vp8"
+		}
+		entry, err := s.tracks.Register(st.key, trackCodec)
+		if err != nil {
+			log.Printf("ingest: track register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
+			st.fd.Close()
+			return
+		}
+		track := entry.Track
+
+		if isH265 {
+			tc, err := transcoder.New(transcoder.Config{
+				Label:       fmt.Sprintf("%s/%s", ss.CameraID, ss.Stream),
+				Height:      s.transcodeHeight,
+				BitrateKbps: s.transcodeBitrate,
+				FPS:         s.transcodeFPS,
+				OnPacket: func(pkt *rtp.Packet) {
+					if err := track.WriteRTP(pkt); err != nil && err != io.ErrClosedPipe {
+						log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
+					}
+				},
+			})
+			if err != nil {
+				log.Printf("ingest: failed to start transcoder for %s/%s: %v — H.265 stream won't be browser-playable", ss.CameraID, ss.Stream, err)
+				s.tracks.Unregister(st.key)
+				st.fd.Close()
+				return
+			}
+			st.tc = tc
+		}
 
 		streams[ss.Index] = st
-		log.Printf("stream started: %s/%s (index=%d, %s auto-detected)", ss.CameraID, ss.Stream, ss.Index, ss.Codec)
+		served := "h264-passthrough"
+		if isH265 {
+			served = "h264-transcoded"
+		}
+		log.Printf("stream started: %s/%s (index=%d, src=%s, %s)", ss.CameraID, ss.Stream, ss.Index, ss.Codec, served)
 
 	case "stream_stop":
 		var ss struct {
@@ -210,11 +248,21 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 		return
 	}
 
-	s.registry.Publish(st.key, rtpData)
-
 	var pkt rtp.Packet
 	if err := pkt.Unmarshal(rtpData); err != nil {
 		return
+	}
+
+	// H.264 passthrough: write the original RTP to the WebRTC track directly.
+	// H.265: the transcoder produces H.264 RTP via its OnPacket callback,
+	// so we feed it Annex-B and let it write to the track itself.
+	if st.tc == nil {
+		entry := s.tracks.Get(st.key)
+		if entry != nil {
+			if err := entry.Track.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
+				log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
+			}
+		}
 	}
 
 	var nalu []byte
@@ -225,12 +273,23 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 	}
 
 	if len(nalu) > 0 {
-		writeNALU(st.file, nalu)
+		// pion's H264/H265 depacketizers return Annex-B (start code prefixed),
+		// so write the bytes directly — do not add another start code.
+		st.file.Write(nalu)
+		if st.tc != nil {
+			if err := st.tc.WriteAnnexB(nalu); err != nil {
+				log.Printf("ingest: transcoder write failed for %s/%s: %v", st.cameraID, st.stream, err)
+			}
+		}
 	}
 }
 
 func (s *Server) closeStream(st *streamState) {
-	s.registry.Unregister(st.key)
+	s.tracks.Unregister(st.key)
+	if st.tc != nil {
+		st.tc.Close()
+		st.tc = nil
+	}
 	st.file.Flush()
 	st.fd.Close()
 }
@@ -240,5 +299,8 @@ func (s *Server) checkAuth(r *http.Request) bool {
 		return true
 	}
 	auth := r.Header.Get("Authorization")
-	return auth == "Bearer "+s.token
+	if auth == "Bearer "+s.token {
+		return true
+	}
+	return r.URL.Query().Get("token") == s.token
 }

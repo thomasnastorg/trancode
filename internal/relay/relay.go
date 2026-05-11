@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -21,7 +23,34 @@ type Config struct {
 	ServerURL     string
 	SiteID        string
 	Token         string
+	// ServerCAFile is the path to a PEM file containing the trusted server
+	// certificate (self-signed) or its issuing CA. When set, the relay only
+	// trusts that cert and InsecureSkipVerify is forced to false.
+	ServerCAFile string
+	// TLSSkipVerify disables certificate verification entirely. Only honored
+	// when ServerCAFile is empty.
 	TLSSkipVerify bool
+}
+
+// tlsConfig builds the tls.Config used by the relay for both the WS dial and
+// the camera-list HTTP client.
+func (c Config) tlsConfig() (*tls.Config, error) {
+	if c.ServerCAFile != "" {
+		pem, err := os.ReadFile(c.ServerCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read server CA %s: %w", c.ServerCAFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("server CA %s: no usable PEM block found", c.ServerCAFile)
+		}
+		return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
+	}
+	if c.TLSSkipVerify {
+		log.Printf("relay: WARNING — InsecureSkipVerify enabled, TLS MITM is possible")
+		return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, nil
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12}, nil
 }
 
 type activeStream struct {
@@ -31,6 +60,7 @@ type activeStream struct {
 
 type Relay struct {
 	cfg     Config
+	tlsCfg  *tls.Config
 	rtpCh   chan rtpMsg
 	readers []*StreamReader
 	streams []activeStream
@@ -45,6 +75,12 @@ func New(cfg Config) *Relay {
 }
 
 func (r *Relay) Run(ctx context.Context) error {
+	tlsCfg, err := r.cfg.tlsConfig()
+	if err != nil {
+		return err
+	}
+	r.tlsCfg = tlsCfg
+
 	cameras, err := r.fetchCameras()
 	if err != nil {
 		return fmt.Errorf("fetch cameras: %w", err)
@@ -112,7 +148,7 @@ func (r *Relay) Run(ctx context.Context) error {
 
 func (r *Relay) connectAndStream(ctx context.Context) error {
 	dialer := websocket.Dialer{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: r.cfg.TLSSkipVerify},
+		TLSClientConfig: r.tlsCfg.Clone(),
 	}
 	headers := http.Header{}
 	if r.cfg.Token != "" {
@@ -194,7 +230,7 @@ func (r *Relay) fetchCameras() ([]*proto.Camera, error) {
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: r.cfg.TLSSkipVerify},
+			TLSClientConfig: r.tlsCfg.Clone(),
 		},
 	}
 

@@ -2,21 +2,37 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
 )
 
 type Server struct {
 	store     *Store
-	registry  *Registry
+	tracks    *TrackRegistry
 	token     string
 	outputDir string
 	tlsCert   string
 	tlsKey    string
 	addr      string
+
+	// WebRTC ICE configuration. When the server runs in a container or
+	// behind NAT, these must be set so pion advertises the host-routable IP
+	// and binds a single, predictable UDP port shared by all PeerConnections
+	// (ICE-UDP mux).
+	webRTCPublicIPs []string
+	webRTCUDPPort   uint16
+	webRTCUDPMux    ice.UDPMux
+
+	transcodeHeight  int
+	transcodeBitrate int
+	transcodeFPS     int
 }
 
 type Config struct {
@@ -25,18 +41,48 @@ type Config struct {
 	OutputDir string
 	TLSCert   string
 	TLSKey    string
+
+	// WebRTCPublicIPs, when non-empty, are advertised as 1:1 NAT host
+	// candidates so peers can reach the server even when its actual
+	// interface addresses are unroutable (Docker bridge, etc.).
+	WebRTCPublicIPs []string
+
+	// WebRTCUDPPort is the single UDP port all PeerConnections share for
+	// media (ICE-UDP mux). The container's host must forward this port so
+	// peers can reach it.
+	WebRTCUDPPort uint16
+
+	// Transcoder output settings for H.265 streams. Zero values fall back to
+	// the transcoder package defaults (540p, 1500kbps, 20fps).
+	TranscodeHeight     int
+	TranscodeBitrateKps int
+	TranscodeFPS        int
 }
 
-func New(cfg Config) *Server {
-	return &Server{
-		store:     NewStore(),
-		registry:  NewRegistry(),
-		token:     cfg.Token,
-		outputDir: cfg.OutputDir,
-		tlsCert:   cfg.TLSCert,
-		tlsKey:    cfg.TLSKey,
-		addr:      cfg.Addr,
+func New(cfg Config) (*Server, error) {
+	s := &Server{
+		store:            NewStore(),
+		tracks:           NewTrackRegistry(),
+		token:            cfg.Token,
+		outputDir:        cfg.OutputDir,
+		tlsCert:          cfg.TLSCert,
+		tlsKey:           cfg.TLSKey,
+		addr:             cfg.Addr,
+		webRTCPublicIPs:  cfg.WebRTCPublicIPs,
+		webRTCUDPPort:    cfg.WebRTCUDPPort,
+		transcodeHeight:  cfg.TranscodeHeight,
+		transcodeBitrate: cfg.TranscodeBitrateKps,
+		transcodeFPS:     cfg.TranscodeFPS,
 	}
+	if cfg.WebRTCUDPPort > 0 {
+		ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: int(cfg.WebRTCUDPPort)})
+		if err != nil {
+			return nil, fmt.Errorf("listen WebRTC UDP mux on :%d: %w", cfg.WebRTCUDPPort, err)
+		}
+		s.webRTCUDPMux = webrtc.NewICEUDPMux(nil, ln)
+		log.Printf("server: WebRTC UDP mux listening on :%d", cfg.WebRTCUDPPort)
+	}
+	return s, nil
 }
 
 func (s *Server) Start() error {
@@ -47,9 +93,10 @@ func (s *Server) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/cameras/", s.authMiddleware(s.routeCameras))
 	mux.HandleFunc("/api/cameras", s.authMiddleware(s.routeCameras))
+	mux.HandleFunc("/api/webrtc/", s.handleWebRTCOffer)
 	mux.HandleFunc("/ws/ingest", s.handleIngest)
-	mux.HandleFunc("/ws/watch/", s.handleWatch)
 	mux.HandleFunc("/ws/echo", s.handleEcho)
+	mux.Handle("/test/", http.StripPrefix("/test/", http.FileServer(http.Dir("test"))))
 
 	log.Printf("server starting on %s", s.addr)
 

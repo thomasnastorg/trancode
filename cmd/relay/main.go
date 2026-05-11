@@ -15,7 +15,8 @@ func main() {
 	serverURL := flag.String("server", "wss://localhost:8443", "server WebSocket URL")
 	siteID := flag.String("site-id", "", "site identifier")
 	token := flag.String("token", "", "auth bearer token")
-	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification")
+	serverCA := flag.String("server-ca", "", "path to a PEM file with the trusted server certificate (cert pinning)")
+	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification (disabled when --server-ca is set)")
 	flag.Parse()
 
 	if *siteID == "" {
@@ -37,6 +38,7 @@ func main() {
 		ServerURL:     *serverURL,
 		SiteID:        *siteID,
 		Token:         *token,
+		ServerCAFile:  *serverCA,
 		TLSSkipVerify: *tlsSkipVerify,
 	})
 

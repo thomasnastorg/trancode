@@ -116,23 +116,23 @@ func (sr *StreamReader) Stop() {
 
 func (sr *StreamReader) detectCodec(desc *description.Session) (*CodecParams, *description.Media, format.Format, error) {
 	for _, media := range desc.Medias {
-		var h264 format.H264
+		var h264 *format.H264
 		if media.FindFormat(&h264) {
 			return &CodecParams{
 				Codec: "h264",
 				SPS:   h264.SPS,
 				PPS:   h264.PPS,
-			}, media, &h264, nil
+			}, media, h264, nil
 		}
 
-		var h265 format.H265
+		var h265 *format.H265
 		if media.FindFormat(&h265) {
 			return &CodecParams{
 				Codec: "h265",
 				SPS:   h265.SPS,
 				PPS:   h265.PPS,
 				VPS:   h265.VPS,
-			}, media, &h265, nil
+			}, media, h265, nil
 		}
 	}
 	return nil, nil, nil, fmt.Errorf("no H.264 or H.265 track found for %s/%s", sr.cameraID, sr.stream)

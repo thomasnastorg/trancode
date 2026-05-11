@@ -5,12 +5,19 @@ services:
       dockerfile: Dockerfile.server
     ports:
       - "8443:8443"
+      - "60000:60000/udp"
     volumes:
       - ./output:/output
       - ./certs:/certs:ro
+      - ./test:/test:ro
     command: >
       --addr :8443
       --token ${AUTH_TOKEN:-changeme}
       --output-dir /output
       --tls-cert /certs/cert.pem
       --tls-key /certs/key.pem
+      --webrtc-public-ips ${WEBRTC_PUBLIC_IPS:-192.168.10.33}
+      --webrtc-udp-port 60000
+      --transcode-height ${TRANSCODE_HEIGHT:-1080}
+      --transcode-bitrate-kbps ${TRANSCODE_BITRATE:-5000}
+      --transcode-fps ${TRANSCODE_FPS:-20}
