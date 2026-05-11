@@ -20,9 +20,9 @@ import (
 )
 
 type Config struct {
-	ServerURL     string
-	SiteID        string
-	Token         string
+	ServerURL string
+	SiteID    string
+	Token     string
 	// ServerCAFile is the path to a PEM file containing the trusted server
 	// certificate (self-signed) or its issuing CA. When set, the relay only
 	// trusts that cert and InsecureSkipVerify is forced to false.
@@ -30,6 +30,10 @@ type Config struct {
 	// TLSSkipVerify disables certificate verification entirely. Only honored
 	// when ServerCAFile is empty.
 	TLSSkipVerify bool
+	// ReconcileInterval controls how often the relay re-fetches the camera
+	// list from the server API and starts/stops StreamReaders to match.
+	// Default 10 s.
+	ReconcileInterval time.Duration
 }
 
 // tlsConfig builds the tls.Config used by the relay for both the WS dial and
@@ -53,7 +57,13 @@ func (c Config) tlsConfig() (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS12}, nil
 }
 
+type streamKey struct {
+	cameraID string
+	stream   string
+}
+
 type activeStream struct {
+	key         streamKey
 	reader      *StreamReader
 	videoIdx    uint8
 	videoParams *CodecParams
@@ -61,19 +71,52 @@ type activeStream struct {
 	audioParams *CodecParams // nil if no audio
 }
 
+// indexAllocator hands out unique uint8 indices for RTP multiplexing and
+// recycles them when streams are torn down so the relay can keep running
+// across many camera adds/removes without ever exceeding the 256 limit.
+type indexAllocator struct {
+	next uint8
+	free []uint8
+}
+
+func (a *indexAllocator) take() (uint8, bool) {
+	if n := len(a.free); n > 0 {
+		i := a.free[n-1]
+		a.free = a.free[:n-1]
+		return i, true
+	}
+	if a.next == 255 {
+		return 0, false
+	}
+	i := a.next
+	a.next++
+	return i, true
+}
+
+func (a *indexAllocator) release(i uint8) {
+	a.free = append(a.free, i)
+}
+
 type Relay struct {
 	cfg     Config
 	tlsCfg  *tls.Config
 	rtpCh   chan rtpMsg
-	readers []*StreamReader
-	streams []activeStream
+	ctrlCh  chan []byte // pre-marshaled JSON messages to push on the live WS
+
 	mu      sync.Mutex
+	streams map[streamKey]*activeStream
+	indices indexAllocator
 }
 
 func New(cfg Config) *Relay {
+	if cfg.ReconcileInterval == 0 {
+		cfg.ReconcileInterval = 10 * time.Second
+	}
 	return &Relay{
-		cfg:   cfg,
-		rtpCh: make(chan rtpMsg, 1024),
+		cfg:     cfg,
+		rtpCh:   make(chan rtpMsg, 1024),
+		ctrlCh:  make(chan []byte, 64),
+		streams: make(map[streamKey]*activeStream),
 	}
 }
 
@@ -84,58 +127,14 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 	r.tlsCfg = tlsCfg
 
-	cameras, err := r.fetchCameras()
-	if err != nil {
-		return fmt.Errorf("fetch cameras: %w", err)
-	}
-	if len(cameras) == 0 {
-		return fmt.Errorf("no cameras found for site %s", r.cfg.SiteID)
-	}
-	log.Printf("relay: fetched %d cameras for site %s", len(cameras), r.cfg.SiteID)
+	r.reconcile() // first pass synchronously so the WS already has streams on connect
 
-	idx := uint8(0)
-	for _, cam := range cameras {
-		for _, st := range []struct {
-			stream  string
-			rtspURL string
-		}{
-			{"main", cam.MainURL},
-			{"sub", cam.SubURL},
-		} {
-			if st.rtspURL == "" {
-				continue
-			}
-			videoIdx := idx
-			audioIdx := idx + 1
-			sr := NewStreamReader(cam.ID, st.stream, st.rtspURL, videoIdx, audioIdx, r.rtpCh)
-			vCP, aCP, err := sr.Start()
-			if err != nil {
-				log.Printf("relay: failed to start %s/%s: %v", cam.ID, st.stream, err)
-				continue
-			}
-			r.mu.Lock()
-			r.readers = append(r.readers, sr)
-			r.streams = append(r.streams, activeStream{
-				reader:      sr,
-				videoIdx:    videoIdx,
-				videoParams: vCP,
-				audioIdx:    audioIdx,
-				audioParams: aCP,
-			})
-			r.mu.Unlock()
-			idx += 2
-		}
-	}
-
-	if len(r.streams) == 0 {
-		return fmt.Errorf("no streams could be started")
-	}
-
+	go r.reconcileLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		r.mu.Lock()
-		for _, sr := range r.readers {
-			sr.Stop()
+		for _, s := range r.streams {
+			s.reader.Stop()
 		}
 		r.mu.Unlock()
 	}()
@@ -154,6 +153,187 @@ func (r *Relay) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-time.After(delay):
 		}
+	}
+}
+
+// reconcileLoop polls the server API at a fixed interval and adds/removes
+// StreamReaders to match the latest camera list.
+func (r *Relay) reconcileLoop(ctx context.Context) {
+	ticker := time.NewTicker(r.cfg.ReconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.reconcile()
+		}
+	}
+}
+
+func (r *Relay) reconcile() {
+	cameras, err := r.fetchCameras()
+	if err != nil {
+		log.Printf("relay: reconcile fetch failed: %v", err)
+		return
+	}
+
+	desired := make(map[streamKey]string)
+	for _, cam := range cameras {
+		if cam.MainURL != "" {
+			desired[streamKey{cam.ID, "main"}] = cam.MainURL
+		}
+		if cam.SubURL != "" {
+			desired[streamKey{cam.ID, "sub"}] = cam.SubURL
+		}
+	}
+
+	r.mu.Lock()
+	type addReq struct {
+		key streamKey
+		url string
+	}
+	var toAdd []addReq
+	for k, url := range desired {
+		if _, exists := r.streams[k]; !exists {
+			toAdd = append(toAdd, addReq{k, url})
+		}
+	}
+	var toRemove []streamKey
+	for k := range r.streams {
+		if _, want := desired[k]; !want {
+			toRemove = append(toRemove, k)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, k := range toRemove {
+		r.removeStream(k)
+	}
+	for _, a := range toAdd {
+		r.addStream(a.key, a.url)
+	}
+}
+
+func (r *Relay) addStream(k streamKey, rtspURL string) {
+	r.mu.Lock()
+	videoIdx, ok := r.indices.take()
+	if !ok {
+		r.mu.Unlock()
+		log.Printf("relay: out of stream indices, can't add %s/%s", k.cameraID, k.stream)
+		return
+	}
+	audioIdx, ok := r.indices.take()
+	if !ok {
+		r.indices.release(videoIdx)
+		r.mu.Unlock()
+		log.Printf("relay: out of stream indices, can't add %s/%s", k.cameraID, k.stream)
+		return
+	}
+	r.mu.Unlock()
+
+	sr := NewStreamReader(k.cameraID, k.stream, rtspURL, videoIdx, audioIdx, r.rtpCh)
+	vCP, aCP, err := sr.Start()
+	if err != nil {
+		log.Printf("relay: failed to start %s/%s: %v", k.cameraID, k.stream, err)
+		r.mu.Lock()
+		r.indices.release(videoIdx)
+		r.indices.release(audioIdx)
+		r.mu.Unlock()
+		return
+	}
+
+	as := &activeStream{
+		key: k, reader: sr,
+		videoIdx: videoIdx, videoParams: vCP,
+		audioIdx: audioIdx, audioParams: aCP,
+	}
+	r.mu.Lock()
+	r.streams[k] = as
+	r.mu.Unlock()
+
+	// Push stream_start messages onto the active WS via ctrlCh. If the WS
+	// is currently disconnected, they queue up to ~64 deep; on reconnect
+	// the snapshot loop in connectAndStream re-announces everything from
+	// r.streams anyway, so a dropped ctrlCh message isn't fatal.
+	r.enqueueStartMessages(as)
+}
+
+func (r *Relay) removeStream(k streamKey) {
+	r.mu.Lock()
+	as, ok := r.streams[k]
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.streams, k)
+	r.indices.release(as.videoIdx)
+	if as.audioParams != nil {
+		r.indices.release(as.audioIdx)
+	}
+	r.mu.Unlock()
+
+	as.reader.Stop()
+	log.Printf("relay: stopped %s/%s", k.cameraID, k.stream)
+
+	r.enqueue(proto.StreamStopMsg{
+		Type:     "stream_stop",
+		Index:    as.videoIdx,
+		CameraID: k.cameraID,
+	})
+	if as.audioParams != nil {
+		r.enqueue(proto.StreamStopMsg{
+			Type:     "stream_stop",
+			Index:    as.audioIdx,
+			CameraID: k.cameraID,
+		})
+	}
+}
+
+func (r *Relay) enqueueStartMessages(s *activeStream) {
+	vMsg := proto.StreamStartMsg{
+		Type:     "stream_start",
+		Index:    s.videoIdx,
+		CameraID: s.key.cameraID,
+		Stream:   s.key.stream,
+		Kind:     "video",
+		Codec:    s.videoParams.Codec,
+	}
+	if len(s.videoParams.SPS) > 0 {
+		vMsg.SPS = base64.StdEncoding.EncodeToString(s.videoParams.SPS)
+	}
+	if len(s.videoParams.PPS) > 0 {
+		vMsg.PPS = base64.StdEncoding.EncodeToString(s.videoParams.PPS)
+	}
+	if len(s.videoParams.VPS) > 0 {
+		vMsg.VPS = base64.StdEncoding.EncodeToString(s.videoParams.VPS)
+	}
+	r.enqueue(vMsg)
+
+	if s.audioParams != nil {
+		r.enqueue(proto.StreamStartMsg{
+			Type:       "stream_start",
+			Index:      s.audioIdx,
+			CameraID:   s.key.cameraID,
+			Stream:     s.key.stream,
+			Kind:       "audio",
+			Codec:      s.audioParams.Codec,
+			SampleRate: s.audioParams.SampleRate,
+			Channels:   s.audioParams.Channels,
+		})
+	}
+}
+
+func (r *Relay) enqueue(msg interface{}) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		log.Printf("relay: marshal control msg: %v", err)
+		return
+	}
+	select {
+	case r.ctrlCh <- data:
+	default:
+		log.Printf("relay: control channel full, dropping message")
 	}
 }
 
@@ -182,64 +362,34 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read hello_ack: %w", err)
 	}
-	var ack struct{ Type string `json:"type"` }
+	var ack struct {
+		Type string `json:"type"`
+	}
 	if err := json.Unmarshal(ackMsg, &ack); err != nil || ack.Type != "hello_ack" {
 		return fmt.Errorf("unexpected ack: %s", string(ackMsg))
 	}
 	log.Printf("relay: connected to server, site=%s", r.cfg.SiteID)
 
+	// Re-announce every currently active stream — covers both the initial
+	// connect and any reconnects after a transient WS drop.
 	r.mu.Lock()
-	streams := make([]activeStream, len(r.streams))
-	copy(streams, r.streams)
+	snapshot := make([]*activeStream, 0, len(r.streams))
+	for _, s := range r.streams {
+		snapshot = append(snapshot, s)
+	}
 	r.mu.Unlock()
-
-	for _, s := range streams {
-		// Announce the video track.
-		vMsg := proto.StreamStartMsg{
-			Type:     "stream_start",
-			Index:    s.videoIdx,
-			CameraID: s.reader.cameraID,
-			Stream:   s.reader.stream,
-			Kind:     "video",
-			Codec:    s.videoParams.Codec,
-		}
-		if len(s.videoParams.SPS) > 0 {
-			vMsg.SPS = base64.StdEncoding.EncodeToString(s.videoParams.SPS)
-		}
-		if len(s.videoParams.PPS) > 0 {
-			vMsg.PPS = base64.StdEncoding.EncodeToString(s.videoParams.PPS)
-		}
-		if len(s.videoParams.VPS) > 0 {
-			vMsg.VPS = base64.StdEncoding.EncodeToString(s.videoParams.VPS)
-		}
-		data, _ := json.Marshal(vMsg)
-		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-			return fmt.Errorf("send stream_start (video): %w", err)
-		}
-
-		// And the audio track, when the camera exposes one.
-		if s.audioParams != nil {
-			aMsg := proto.StreamStartMsg{
-				Type:       "stream_start",
-				Index:      s.audioIdx,
-				CameraID:   s.reader.cameraID,
-				Stream:     s.reader.stream,
-				Kind:       "audio",
-				Codec:      s.audioParams.Codec,
-				SampleRate: s.audioParams.SampleRate,
-				Channels:   s.audioParams.Channels,
-			}
-			data, _ := json.Marshal(aMsg)
-			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-				return fmt.Errorf("send stream_start (audio): %w", err)
-			}
-		}
+	for _, s := range snapshot {
+		r.enqueueStartMessages(s)
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case ctrl := <-r.ctrlCh:
+			if err := conn.WriteMessage(websocket.TextMessage, ctrl); err != nil {
+				return fmt.Errorf("WS ctrl write: %w", err)
+			}
 		case msg, ok := <-r.rtpCh:
 			if !ok {
 				return nil
