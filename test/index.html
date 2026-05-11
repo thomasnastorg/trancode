@@ -28,6 +28,7 @@
     .iconbtn:disabled { opacity: 0.3; cursor: not-allowed; }
     .iconbtn.on { background: #2e7d32; color: #fff; }
     .iconbtn.recording { background: #b71c1c; color: #fff; }
+    .iconbtn.danger:hover { background: #b71c1c; color: #fff; }
     .badge { padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; font-weight: 600; }
     .badge.live { background: #2e7d32; }
     .badge.off { background: #555; }
@@ -173,6 +174,7 @@
             <span class="badge ${typeBadgeClass}">${typeLabel}</span>
             <span class="badge off" id="res-${cam.id}">-</span>
             <span class="badge off" id="state-${cam.id}">init</span>
+            <button class="iconbtn danger" id="del-${cam.id}" title="Supprimer cette caméra">🗑️</button>
           </span>
         </div>
         <div class="video-wrap">
@@ -199,6 +201,22 @@
       const overlayEl = document.getElementById(`overlay-${cam.id}`);
       const soundBtn = document.getElementById(`sound-${cam.id}`);
       const micBtn = cam.type === 'intercom' ? document.getElementById(`mic-${cam.id}`) : null;
+      const delBtn = document.getElementById(`del-${cam.id}`);
+
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`Supprimer la caméra "${cam.name}" (${cam.id}) ?`)) return;
+        const res = await fetch(`${SERVER}/api/cameras/${encodeURIComponent(cam.id)}?token=${TOKEN}`, {
+          method: 'DELETE',
+        });
+        if (!res.ok && res.status !== 404) {
+          alert(`Suppression échouée (HTTP ${res.status})`);
+          return;
+        }
+        if (player) player.stop();
+        delete window.__players[`${cam.id}/sub`];
+        delete window.__players[`${cam.id}/main`];
+        card.remove();
+      });
 
       // Sound off by default; clicking it unmutes (also satisfies browsers'
       // autoplay-with-audio policy which requires a user gesture).
