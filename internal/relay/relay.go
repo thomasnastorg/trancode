@@ -54,8 +54,11 @@ func (c Config) tlsConfig() (*tls.Config, error) {
 }
 
 type activeStream struct {
-	reader *StreamReader
-	params *CodecParams
+	reader      *StreamReader
+	videoIdx    uint8
+	videoParams *CodecParams
+	audioIdx    uint8
+	audioParams *CodecParams // nil if no audio
 }
 
 type Relay struct {
@@ -102,17 +105,25 @@ func (r *Relay) Run(ctx context.Context) error {
 			if st.rtspURL == "" {
 				continue
 			}
-			sr := NewStreamReader(cam.ID, st.stream, st.rtspURL, idx, r.rtpCh)
-			cp, err := sr.Start()
+			videoIdx := idx
+			audioIdx := idx + 1
+			sr := NewStreamReader(cam.ID, st.stream, st.rtspURL, videoIdx, audioIdx, r.rtpCh)
+			vCP, aCP, err := sr.Start()
 			if err != nil {
 				log.Printf("relay: failed to start %s/%s: %v", cam.ID, st.stream, err)
 				continue
 			}
 			r.mu.Lock()
 			r.readers = append(r.readers, sr)
-			r.streams = append(r.streams, activeStream{reader: sr, params: cp})
+			r.streams = append(r.streams, activeStream{
+				reader:      sr,
+				videoIdx:    videoIdx,
+				videoParams: vCP,
+				audioIdx:    audioIdx,
+				audioParams: aCP,
+			})
 			r.mu.Unlock()
-			idx++
+			idx += 2
 		}
 	}
 
@@ -183,25 +194,45 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 	r.mu.Unlock()
 
 	for _, s := range streams {
-		msg := proto.StreamStartMsg{
+		// Announce the video track.
+		vMsg := proto.StreamStartMsg{
 			Type:     "stream_start",
-			Index:    s.reader.index,
+			Index:    s.videoIdx,
 			CameraID: s.reader.cameraID,
 			Stream:   s.reader.stream,
-			Codec:    s.params.Codec,
+			Kind:     "video",
+			Codec:    s.videoParams.Codec,
 		}
-		if len(s.params.SPS) > 0 {
-			msg.SPS = base64.StdEncoding.EncodeToString(s.params.SPS)
+		if len(s.videoParams.SPS) > 0 {
+			vMsg.SPS = base64.StdEncoding.EncodeToString(s.videoParams.SPS)
 		}
-		if len(s.params.PPS) > 0 {
-			msg.PPS = base64.StdEncoding.EncodeToString(s.params.PPS)
+		if len(s.videoParams.PPS) > 0 {
+			vMsg.PPS = base64.StdEncoding.EncodeToString(s.videoParams.PPS)
 		}
-		if len(s.params.VPS) > 0 {
-			msg.VPS = base64.StdEncoding.EncodeToString(s.params.VPS)
+		if len(s.videoParams.VPS) > 0 {
+			vMsg.VPS = base64.StdEncoding.EncodeToString(s.videoParams.VPS)
 		}
-		data, _ := json.Marshal(msg)
+		data, _ := json.Marshal(vMsg)
 		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-			return fmt.Errorf("send stream_start: %w", err)
+			return fmt.Errorf("send stream_start (video): %w", err)
+		}
+
+		// And the audio track, when the camera exposes one.
+		if s.audioParams != nil {
+			aMsg := proto.StreamStartMsg{
+				Type:       "stream_start",
+				Index:      s.audioIdx,
+				CameraID:   s.reader.cameraID,
+				Stream:     s.reader.stream,
+				Kind:       "audio",
+				Codec:      s.audioParams.Codec,
+				SampleRate: s.audioParams.SampleRate,
+				Channels:   s.audioParams.Channels,
+			}
+			data, _ := json.Marshal(aMsg)
+			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				return fmt.Errorf("send stream_start (audio): %w", err)
+			}
 		}
 	}
 

@@ -24,6 +24,10 @@
     .controls { padding: 0.4rem 0.8rem; display: flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; border-top: 1px solid #0f3460; }
     .controls select { background: #0f3460; color: #eee; border: none; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.75rem; }
     .controls .stats { margin-left: auto; color: #888; }
+    .iconbtn { background: #0f3460; color: #aaa; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.85rem; cursor: pointer; line-height: 1; }
+    .iconbtn:disabled { opacity: 0.3; cursor: not-allowed; }
+    .iconbtn.on { background: #2e7d32; color: #fff; }
+    .iconbtn.recording { background: #b71c1c; color: #fff; }
     .badge { padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; font-weight: 600; }
     .badge.live { background: #2e7d32; }
     .badge.off { background: #555; }
@@ -70,8 +74,10 @@
           iceServers: [],
         });
 
-        // We only consume video here
+        // Recv video + audio. Audio only delivers RTP when the camera
+        // exposes a PCMU track (visiophone main/sub, dome with audio).
         this.pc.addTransceiver('video', { direction: 'recvonly' });
+        this.pc.addTransceiver('audio', { direction: 'recvonly' });
 
         this.pc.ontrack = (ev) => {
           const [remoteStream] = ev.streams;
@@ -178,6 +184,8 @@
             <option value="sub">Sub</option>
             <option value="main">Main</option>
           </select>
+          <button class="iconbtn" id="sound-${cam.id}" title="Activer le son" disabled>🔇</button>
+          ${cam.type === 'intercom' ? `<button class="iconbtn" id="mic-${cam.id}" title="Activer le micro (parler)" disabled>🎤</button>` : ''}
           <span class="stats" id="stats-${cam.id}">— kbps</span>
         </div>
       `;
@@ -189,6 +197,43 @@
       const stateEl = document.getElementById(`state-${cam.id}`);
       const resEl = document.getElementById(`res-${cam.id}`);
       const overlayEl = document.getElementById(`overlay-${cam.id}`);
+      const soundBtn = document.getElementById(`sound-${cam.id}`);
+      const micBtn = cam.type === 'intercom' ? document.getElementById(`mic-${cam.id}`) : null;
+
+      // Sound off by default; clicking it unmutes (also satisfies browsers'
+      // autoplay-with-audio policy which requires a user gesture).
+      videoEl.muted = true;
+      soundBtn.addEventListener('click', () => {
+        videoEl.muted = !videoEl.muted;
+        soundBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+        soundBtn.classList.toggle('on', !videoEl.muted);
+      });
+
+      if (micBtn) {
+        micBtn.addEventListener('click', async () => {
+          // Phase 2 (talkback to Hikvision via ISAPI) — not wired yet.
+          // The button captures the mic so we can already see the intent
+          // and verify permissions UX, but nothing is sent to the camera yet.
+          if (micBtn.classList.contains('recording')) {
+            micBtn.classList.remove('recording');
+            micBtn.textContent = '🎤';
+            if (player && player._micStream) {
+              player._micStream.getTracks().forEach(t => t.stop());
+              player._micStream = null;
+            }
+            return;
+          }
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (player) player._micStream = stream;
+            micBtn.classList.add('recording');
+            micBtn.textContent = '🔴';
+            console.log('mic capture started (talkback not implemented yet)');
+          } catch (e) {
+            console.error('mic access denied:', e);
+          }
+        });
+      }
 
       videoEl.addEventListener('loadedmetadata', () => {
         if (videoEl.videoWidth && videoEl.videoHeight) {
@@ -215,9 +260,24 @@
         resEl.className = 'badge off';
         statsEl.textContent = '— kbps';
 
+        // Reset audio controls between stream switches.
+        soundBtn.disabled = true;
+        soundBtn.classList.remove('on');
+        soundBtn.textContent = '🔇';
+        videoEl.muted = true;
+        if (micBtn) {
+          micBtn.disabled = true;
+          micBtn.classList.remove('recording');
+          micBtn.textContent = '🎤';
+        }
+
         player = new WebRTCPlayer(videoEl, cam.id, stream, (state) => {
           stateEl.textContent = state;
           stateEl.className = `badge ${state === 'connected' ? 'live' : state === 'failed' ? 'err' : 'off'}`;
+          if (state === 'connected') {
+            soundBtn.disabled = false;
+            if (micBtn) micBtn.disabled = false;
+          }
         });
         player.onStats = (kbps) => {
           statsEl.textContent = `${kbps.toFixed(0)} kbps · ${stream}`;

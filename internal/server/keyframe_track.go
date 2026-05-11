@@ -230,6 +230,11 @@ func (k *KeyframeTrack) isKeyframePayload(payload []byte) bool {
 	switch k.codecID {
 	case "vp8":
 		return vp8IsKeyframe(payload)
+	case "pcmu", "opus":
+		// Audio codecs are stateless on a per-packet basis: every packet is
+		// independently decodable, so treat every packet as a "keyframe"
+		// from the bootstrap/replay POV.
+		return true
 	default:
 		return h264ContainsIDR(payload)
 	}

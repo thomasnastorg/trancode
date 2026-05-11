@@ -14,12 +14,14 @@ type StreamKey struct {
 	Stream   string
 }
 
-// TrackEntry holds the WebRTC fan-out track for a single ingest stream, plus
-// codec parameters (kept for diagnostics and to expose to API consumers).
+// TrackEntry holds the video (and optional audio) WebRTC fan-out tracks for a
+// single ingest stream.
 type TrackEntry struct {
-	Key   StreamKey
-	Codec string
-	Track *KeyframeTrack
+	Key        StreamKey
+	Codec      string
+	Track      *KeyframeTrack
+	AudioCodec string
+	AudioTrack *KeyframeTrack
 }
 
 // TrackRegistry maps StreamKey → TrackEntry. The track receives RTP packets
@@ -34,12 +36,13 @@ func NewTrackRegistry() *TrackRegistry {
 	return &TrackRegistry{tracks: make(map[StreamKey]*TrackEntry)}
 }
 
-// Register creates a TrackLocalStaticRTP for the given key and codec.
-// codec must be "h264" (no other browser-playable codec is supported).
+// Register creates a video track entry for the given key/codec. The audio
+// track for the same key is attached separately via RegisterAudio so video
+// and audio are bundled in one TrackEntry.
 func (r *TrackRegistry) Register(key StreamKey, codec string) (*TrackEntry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.tracks[key]; ok {
+	if existing, ok := r.tracks[key]; ok && existing.Track != nil {
 		return existing, nil
 	}
 
@@ -56,17 +59,61 @@ func (r *TrackRegistry) Register(key StreamKey, codec string) (*TrackEntry, erro
 			MimeType:  webrtc.MimeTypeVP8,
 			ClockRate: 90000,
 		}
+	case "pcmu":
+		cap = webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypePCMU,
+			ClockRate: 8000,
+			Channels:  1,
+		}
 	default:
 		return nil, fmt.Errorf("unsupported codec %q for WebRTC track", codec)
 	}
 
-	trackID := fmt.Sprintf("%s_%s", key.CameraID, key.Stream)
+	trackID := fmt.Sprintf("%s_%s_v", key.CameraID, key.Stream)
 	streamID := key.CameraID
 	track := NewKeyframeTrack(cap, codec, trackID, streamID)
 
-	entry := &TrackEntry{Key: key, Codec: codec, Track: track}
-	r.tracks[key] = entry
-	log.Printf("tracks: registered %s/%s codec=%s", key.CameraID, key.Stream, codec)
+	entry, ok := r.tracks[key]
+	if !ok {
+		entry = &TrackEntry{Key: key}
+		r.tracks[key] = entry
+	}
+	entry.Codec = codec
+	entry.Track = track
+	log.Printf("tracks: registered %s/%s video codec=%s", key.CameraID, key.Stream, codec)
+	return entry, nil
+}
+
+// RegisterAudio attaches an audio track to the entry at the given key,
+// creating the entry if needed. codec must be one supported by the
+// MediaEngine (currently only "pcmu").
+func (r *TrackRegistry) RegisterAudio(key StreamKey, codec string) (*TrackEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, ok := r.tracks[key]; ok && existing.AudioTrack != nil {
+		return existing, nil
+	}
+
+	if codec != "pcmu" {
+		return nil, fmt.Errorf("unsupported audio codec %q", codec)
+	}
+	cap := webrtc.RTPCodecCapability{
+		MimeType:  webrtc.MimeTypePCMU,
+		ClockRate: 8000,
+		Channels:  1,
+	}
+	trackID := fmt.Sprintf("%s_%s_a", key.CameraID, key.Stream)
+	streamID := key.CameraID
+	track := NewKeyframeTrack(cap, "pcmu", trackID, streamID)
+
+	entry, ok := r.tracks[key]
+	if !ok {
+		entry = &TrackEntry{Key: key}
+		r.tracks[key] = entry
+	}
+	entry.AudioCodec = codec
+	entry.AudioTrack = track
+	log.Printf("tracks: registered %s/%s audio codec=%s", key.CameraID, key.Stream, codec)
 	return entry, nil
 }
 

@@ -26,15 +26,17 @@ var upgrader = websocket.Upgrader{
 var startCode = []byte{0x00, 0x00, 0x00, 0x01}
 
 type streamState struct {
-	cameraID string
-	stream   string
-	codec    string
+	cameraID   string
+	stream     string
+	codec      string
 	depackH264 *codecs.H264Packet
 	depackH265 *codecs.H265Packet
-	file     *bufio.Writer
-	fd       *os.File
-	key      StreamKey
-	tc       *transcoder.Transcoder
+	file       *bufio.Writer
+	fd         *os.File
+	key        StreamKey
+	tc         *transcoder.Transcoder
+	// audioTrack is set for audio streamStates; video streamStates leave it nil.
+	audioTrack *KeyframeTrack
 }
 
 func writeNALU(w io.Writer, nalu []byte) error {
@@ -119,6 +121,7 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			Index    uint8  `json:"index"`
 			CameraID string `json:"camera_id"`
 			Stream   string `json:"stream"`
+			Kind     string `json:"kind"`
 			Codec    string `json:"codec"`
 			SPS      string `json:"sps"`
 			PPS      string `json:"pps"`
@@ -131,6 +134,24 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 
 		if old, exists := streams[ss.Index]; exists {
 			s.closeStream(old)
+		}
+
+		if ss.Kind == "audio" {
+			key := StreamKey{CameraID: ss.CameraID, Stream: ss.Stream}
+			entry, err := s.tracks.RegisterAudio(key, ss.Codec)
+			if err != nil {
+				log.Printf("ingest: audio register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
+				return
+			}
+			streams[ss.Index] = &streamState{
+				cameraID:   ss.CameraID,
+				stream:     ss.Stream,
+				codec:      ss.Codec,
+				key:        key,
+				audioTrack: entry.AudioTrack,
+			}
+			log.Printf("audio stream started: %s/%s (index=%d, codec=%s)", ss.CameraID, ss.Stream, ss.Index, ss.Codec)
+			return
 		}
 
 		ext := "h264"
@@ -253,6 +274,15 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 		return
 	}
 
+	// Audio path: forward the RTP straight to the audio track. No depack,
+	// no archival yet.
+	if st.audioTrack != nil {
+		if err := st.audioTrack.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
+			log.Printf("audio track write %s/%s: %v", st.cameraID, st.stream, err)
+		}
+		return
+	}
+
 	// H.264 passthrough: write the original RTP to the WebRTC track directly.
 	// H.265: the transcoder produces H.264 RTP via its OnPacket callback,
 	// so we feed it Annex-B and let it write to the track itself.
@@ -285,13 +315,22 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 }
 
 func (s *Server) closeStream(st *streamState) {
+	if st.audioTrack != nil {
+		// Audio streams share the StreamKey with their video sibling — only
+		// unregister at the key level when the video side goes away.
+		return
+	}
 	s.tracks.Unregister(st.key)
 	if st.tc != nil {
 		st.tc.Close()
 		st.tc = nil
 	}
-	st.file.Flush()
-	st.fd.Close()
+	if st.file != nil {
+		st.file.Flush()
+	}
+	if st.fd != nil {
+		st.fd.Close()
+	}
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {

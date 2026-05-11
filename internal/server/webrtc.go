@@ -65,9 +65,17 @@ func (s *Server) handleWebRTCOffer(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := pc.AddTrack(entry.Track); err != nil {
 		pc.Close()
-		log.Printf("webrtc: AddTrack: %v", err)
+		log.Printf("webrtc: AddTrack video: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+	if entry.AudioTrack != nil {
+		if _, err := pc.AddTrack(entry.AudioTrack); err != nil {
+			pc.Close()
+			log.Printf("webrtc: AddTrack audio: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -134,6 +142,18 @@ func (s *Server) newPeerConnection() (*webrtc.PeerConnection, error) {
 		},
 		PayloadType: 97,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+	// G.711 µ-law for intercom audio (matches what Hikvision visiophones emit
+	// natively in their RTSP audio track — no transcoding needed).
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypePCMU,
+			ClockRate: 8000,
+			Channels:  1,
+		},
+		PayloadType: 0, // PCMU is the well-known fixed payload type 0
+	}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
 	}
 
