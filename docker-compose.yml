@@ -10,6 +10,7 @@ services:
       - ./output:/output
       - ./certs:/certs:ro
       - ./test:/test:ro
+      - ./api:/api:ro
     command: >
       --addr :8443
       --token ${AUTH_TOKEN:-changeme}

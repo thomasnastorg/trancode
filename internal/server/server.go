@@ -94,6 +94,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/cameras/", s.authMiddleware(s.routeCameras))
 	mux.HandleFunc("/api/cameras", s.authMiddleware(s.routeCameras))
 	mux.HandleFunc("/api/webrtc/", s.handleWebRTCOffer)
+	mux.HandleFunc("/api/openapi.yaml", s.handleOpenAPISpec)
 	mux.HandleFunc("/ws/ingest", s.handleIngest)
 	mux.HandleFunc("/ws/echo", s.handleEcho)
 	mux.Handle("/test/", http.StripPrefix("/test/", http.FileServer(http.Dir("test"))))
@@ -114,6 +115,15 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// handleOpenAPISpec serves the OpenAPI specification YAML. Intentionally
+// unauthenticated — the schema describes how to authenticate but doesn't
+// leak any data on its own.
+func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeFile(w, r, "api/openapi.yaml")
 }
 
 func (s *Server) handleEcho(w http.ResponseWriter, r *http.Request) {

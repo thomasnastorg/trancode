@@ -1,0 +1,339 @@
+openapi: 3.1.0
+info:
+  title: Trancode HTTP API
+  version: "0.2.0"
+  description: |
+    REST + WebRTC signaling endpoints exposed by the Trancode server.
+
+    Toutes les requêtes nécessitent une authentification par token, transmise
+    soit dans l'en-tête `Authorization: Bearer <token>`, soit en query-string
+    `?token=<token>`. Le token est configuré côté serveur via `--token` (ou
+    la variable d'env `AUTH_TOKEN` dans le `docker-compose.yml`).
+
+    Le streaming média n'utilise pas REST mais WebRTC : les caméras
+    enregistrées via cette API sont consommables via le endpoint signaling
+    `/api/webrtc/{camera_id}/{stream}` (offer SDP → answer SDP) puis le
+    transport DTLS-SRTP s'établit directement entre le navigateur et le
+    serveur sur le port UDP exposé (60000 par défaut).
+
+servers:
+  - url: https://192.168.10.33:8443
+    description: Dev (LAN, certificat auto-signé)
+  - url: https://localhost:8443
+    description: Dev (sur le serveur lui-même)
+
+security:
+  - bearerAuth: []
+  - tokenQuery: []
+
+tags:
+  - name: cameras
+    description: CRUD sur les caméras déclarées au serveur.
+  - name: webrtc
+    description: Signaling SDP pour ouvrir un flux WebRTC.
+  - name: websocket
+    description: Endpoints WebSocket (relay et debug).
+
+paths:
+  /api/cameras:
+    get:
+      tags: [cameras]
+      summary: Liste les caméras
+      description: |
+        Renvoie toutes les caméras enregistrées, ou seulement celles d'un site
+        donné si `site_id` est fourni en query string.
+      parameters:
+        - in: query
+          name: site_id
+          schema: { type: string }
+          required: false
+          description: Filtre par identifiant de site.
+      responses:
+        '200':
+          description: Liste des caméras
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Camera' }
+              examples:
+                lab:
+                  value:
+                    - id: cam1
+                      name: Visiophone
+                      site_id: site1
+                      type: intercom
+                      main_url: rtsp://admin:****@192.168.20.6/Streaming/Channels/101
+                      sub_url: rtsp://admin:****@192.168.20.6/Streaming/Channels/102
+                    - id: cam2
+                      name: Dome 4K
+                      site_id: site1
+                      type: camera
+                      main_url: rtsp://admin:****@192.168.20.7/Streaming/Channels/101
+                      sub_url: rtsp://admin:****@192.168.20.7/Streaming/Channels/102
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [cameras]
+      summary: Enregistre une nouvelle caméra
+      description: |
+        Crée une entrée caméra dans le store en mémoire du serveur. Le store
+        est volatile : les caméras sont perdues au restart, à ré-injecter.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CameraInput' }
+            examples:
+              intercom:
+                value:
+                  id: cam1
+                  name: Visiophone
+                  site_id: site1
+                  type: intercom
+                  main_url: rtsp://admin:password@192.168.20.6/Streaming/Channels/101
+                  sub_url: rtsp://admin:password@192.168.20.6/Streaming/Channels/102
+              camera:
+                value:
+                  id: cam2
+                  name: Dome 4K
+                  site_id: site1
+                  type: camera
+                  main_url: rtsp://admin:password@192.168.20.7/Streaming/Channels/101
+                  sub_url: rtsp://admin:password@192.168.20.7/Streaming/Channels/102
+      responses:
+        '201':
+          description: Caméra créée
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Camera' }
+        '400':
+          description: |
+            Corps invalide. Erreurs possibles : champ obligatoire manquant
+            (`id`, `site_id`, `main_url`, `sub_url`), `type` autre que
+            `camera`/`intercom`, JSON invalide.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "id, site_id, main_url, and sub_url are required"
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Une caméra avec ce `id` existe déjà
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "camera cam1 already exists"
+
+  /api/cameras/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+        description: Identifiant de caméra (champ `id`).
+    get:
+      tags: [cameras]
+      summary: Récupère une caméra par son id
+      responses:
+        '200':
+          description: La caméra
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Camera' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [cameras]
+      summary: Supprime une caméra
+      responses:
+        '204':
+          description: Supprimée
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/webrtc/{camera_id}/{stream}:
+    post:
+      tags: [webrtc]
+      summary: Échange SDP pour ouvrir un flux WebRTC
+      description: |
+        Signaling **non-trickle** : le client envoie son SDP offer une fois
+        que son `RTCPeerConnection` a fini la collecte de ses candidates ICE,
+        le serveur attend lui aussi la fin de sa collecte avant de répondre
+        avec son SDP answer. Le transport média s'établit ensuite directement
+        en DTLS-SRTP sur l'IP/port `webrtc-public-ips:webrtc-udp-port` (60000
+        par défaut), via le mux UDP partagé.
+
+        Le track vidéo retourné dépend de la source :
+        - Caméra H.264 → passthrough (codec WebRTC `H264`, `profile-level-id=42001f`)
+        - Caméra H.265 → transcodage VP8 par ffmpeg côté serveur
+
+        Si la caméra expose une piste audio G.711 µ-law, elle est servie
+        en plus comme track WebRTC `PCMU/8000` (payload type 0).
+
+        Le PeerConnection côté browser doit donc proposer **un transceiver
+        video recvonly + un transceiver audio recvonly** dans son offer pour
+        que le serveur puisse y attacher ses tracks.
+      parameters:
+        - in: path
+          name: camera_id
+          required: true
+          schema: { type: string }
+          description: Identifiant de la caméra (champ `id`).
+        - in: path
+          name: stream
+          required: true
+          schema:
+            type: string
+            enum: [main, sub]
+          description: Flux principal ou secondaire de la caméra.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SDPEnvelope' }
+            examples:
+              offer:
+                summary: SDP offer typique d'un navigateur
+                value:
+                  sdp: |
+                    v=0
+                    o=- 4611731400430051336 2 IN IP4 127.0.0.1
+                    s=-
+                    t=0 0
+                    a=group:BUNDLE 0 1
+                    m=video 9 UDP/TLS/RTP/SAVPF 96 103
+                    ...
+                    m=audio 9 UDP/TLS/RTP/SAVPF 0
+                    a=rtpmap:0 PCMU/8000
+                    ...
+      responses:
+        '200':
+          description: SDP answer du serveur
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SDPEnvelope' }
+        '400':
+          description: |
+            JSON invalide ou SDP non parseable.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "invalid offer: failed to unmarshal SDP: ..."
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: |
+            Aucun flux actif pour cette `camera_id`/`stream`. Causes
+            possibles : la caméra n'est pas encore enregistrée, le relay
+            n'est pas connecté, ou le relay n'a pas réussi à se connecter
+            au RTSP de la caméra.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "stream not active"
+
+  /ws/ingest:
+    get:
+      tags: [websocket]
+      summary: WebSocket d'ingestion (utilisé par le relay)
+      description: |
+        Endpoint utilisé par le relay Raspberry Pi pour pousser les paquets
+        RTP capturés depuis les caméras RTSP. **Pas destiné aux clients
+        finaux.**
+
+        Protocole, après upgrade WebSocket :
+        1. Le relay envoie un message texte JSON `{"type":"hello","site_id":"..."}`
+        2. Le serveur répond `{"type":"hello_ack"}`
+        3. Pour chaque média (vidéo ou audio) découvert, le relay envoie un
+           message texte `stream_start` (voir `StreamStartMsg`).
+        4. Ensuite, chaque message binaire est `[index uint8][rtp_packet ...]`,
+           où `index` désigne le stream déclaré.
+        5. Optionnellement un message texte `stream_stop` ferme un stream.
+      responses:
+        '101':
+          description: Switching Protocols (WebSocket)
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /ws/echo:
+    get:
+      tags: [websocket]
+      summary: WebSocket d'écho (debug uniquement)
+      description: |
+        Renvoie tels quels les messages envoyés. Envoyer
+        `{"type":"stop"}` ferme la connexion. Utilisé pour valider le
+        chemin TLS/WS en bout de pipeline.
+      responses:
+        '101': { description: Switching Protocols (WebSocket) }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "Token transmis via l'en-tête `Authorization: Bearer <token>`."
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Alternative au header Bearer, surtout utile pour les WebSocket
+        depuis le navigateur (les WebSocket DOM ne supportent pas les
+        headers HTTP custom).
+
+  responses:
+    Unauthorized:
+      description: Token manquant ou invalide
+      content:
+        text/plain:
+          schema: { type: string }
+          example: "unauthorized"
+    NotFound:
+      description: Ressource introuvable
+      content:
+        text/plain:
+          schema: { type: string }
+          example: "not found"
+
+  schemas:
+    Camera:
+      type: object
+      required: [id, name, site_id, main_url, sub_url]
+      properties:
+        id:
+          type: string
+          description: Identifiant unique de la caméra.
+          example: cam1
+        name:
+          type: string
+          example: Visiophone entrée
+        site_id:
+          type: string
+          example: site1
+        type:
+          type: string
+          enum: [camera, intercom]
+          default: camera
+          description: |
+            - `camera` : caméra de surveillance classique
+            - `intercom` : visiophone, déclenche les boutons audio + (futur)
+              talkback dans le frontend
+        main_url:
+          type: string
+          format: uri
+          description: URL RTSP du flux principal (HD).
+          example: rtsp://admin:password@192.168.20.6/Streaming/Channels/101
+        sub_url:
+          type: string
+          format: uri
+          description: URL RTSP du flux secondaire (basse résolution).
+          example: rtsp://admin:password@192.168.20.6/Streaming/Channels/102
+
+    CameraInput:
+      allOf:
+        - $ref: '#/components/schemas/Camera'
+
+    SDPEnvelope:
+      type: object
+      required: [sdp]
+      properties:
+        sdp:
+          type: string
+          description: Session Description Protocol au format texte (RFC 8866).
