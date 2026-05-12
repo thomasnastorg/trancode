@@ -12,19 +12,22 @@
     .status { font-size: 0.8rem; padding: 0.2rem 0.6rem; border-radius: 4px; background: #333; }
     .status.ok { background: #1b5e20; }
     .status.err { background: #b71c1c; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); gap: 1rem; padding: 1rem; }
-    .card { background: #16213e; border-radius: 8px; overflow: hidden; border: 1px solid #0f3460; }
-    .card-header { padding: 0.5rem 0.8rem; display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; border-bottom: 1px solid #0f3460; }
-    .card-header .name { font-weight: 600; }
-    .card-header .info { color: #aaa; font-size: 0.75rem; display: flex; gap: 0.4rem; align-items: center; }
+    /* Auto-fit grid that sizes columns down so every camera fits in the
+       viewport without the user having to scroll, even with 5+ feeds. */
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0.5rem; padding: 0.5rem; align-content: start; }
+    .card { background: #16213e; border-radius: 6px; overflow: hidden; border: 1px solid #0f3460; display: flex; flex-direction: column; }
+    .card-header { padding: 0.35rem 0.5rem; display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; border-bottom: 1px solid #0f3460; gap: 0.3rem; }
+    .card-header .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .card-header .info { color: #aaa; font-size: 0.7rem; display: flex; gap: 0.25rem; align-items: center; flex-shrink: 0; }
     .video-wrap { position: relative; }
-    .card video { width: 100%; display: block; background: #000; min-height: 270px; }
+    /* Keep 16:9 so the page height stays predictable regardless of stream resolution. */
+    .card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
     .video-overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.75); color: #eee; font-size: 0.85rem; text-align: center; padding: 1rem; }
     .video-overlay.show { display: flex; }
-    .controls { padding: 0.4rem 0.8rem; display: flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; border-top: 1px solid #0f3460; }
-    .controls select { background: #0f3460; color: #eee; border: none; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.75rem; }
-    .controls .stats { margin-left: auto; color: #888; }
-    .iconbtn { background: #0f3460; color: #aaa; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.85rem; cursor: pointer; line-height: 1; }
+    .controls { padding: 0.3rem 0.5rem; display: flex; gap: 0.3rem; align-items: center; font-size: 0.7rem; border-top: 1px solid #0f3460; }
+    .controls select { background: #0f3460; color: #eee; border: none; padding: 0.15rem 0.3rem; border-radius: 4px; font-size: 0.7rem; }
+    .controls .stats { margin-left: auto; color: #888; font-size: 0.65rem; }
+    .iconbtn { background: #0f3460; color: #aaa; border: none; padding: 0.15rem 0.35rem; border-radius: 4px; font-size: 0.75rem; cursor: pointer; line-height: 1; }
     .iconbtn:disabled { opacity: 0.3; cursor: not-allowed; }
     .iconbtn.on { background: #2e7d32; color: #fff; }
     .iconbtn.recording { background: #b71c1c; color: #fff; }
