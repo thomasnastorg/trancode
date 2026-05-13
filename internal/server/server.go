@@ -86,8 +86,11 @@ func New(cfg Config) (*Server, error) {
 }
 
 func (s *Server) Start() error {
-	if err := os.MkdirAll(s.outputDir, 0755); err != nil {
-		return err
+	if s.outputDir != "" {
+		if err := os.MkdirAll(s.outputDir, 0755); err != nil {
+			return err
+		}
+		log.Printf("server: archiving raw streams to %s", s.outputDir)
 	}
 
 	mux := http.NewServeMux()

@@ -154,24 +154,10 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			return
 		}
 
-		ext := "h264"
-		if ss.Codec == "h265" || ss.Codec == "hevc" {
-			ext = "h265"
-		}
-		filename := filepath.Join(s.outputDir, fmt.Sprintf("%s_%s.%s", ss.CameraID, ss.Stream, ext))
-		fd, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err != nil {
-			log.Printf("ingest: failed to open file %s: %v", filename, err)
-			return
-		}
-		bw := bufio.NewWriterSize(fd, 256*1024)
-
 		st := &streamState{
 			cameraID: ss.CameraID,
 			stream:   ss.Stream,
 			codec:    ss.Codec,
-			file:     bw,
-			fd:       fd,
 			key:      StreamKey{CameraID: ss.CameraID, Stream: ss.Stream},
 		}
 
@@ -188,14 +174,32 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			vpsBytes, _ = base64.StdEncoding.DecodeString(ss.VPS)
 		}
 
-		if ss.Codec == "h265" && len(vpsBytes) > 0 {
-			writeNALU(bw, vpsBytes)
-		}
-		if len(spsBytes) > 0 {
-			writeNALU(bw, spsBytes)
-		}
-		if len(ppsBytes) > 0 {
-			writeNALU(bw, ppsBytes)
+		// Archival to disk is opt-in (--output-dir=""): when enabled, open
+		// the raw bitstream file and seed it with VPS/SPS/PPS so the
+		// resulting .h264/.h265 is decodable without external context.
+		if s.outputDir != "" {
+			ext := "h264"
+			if ss.Codec == "h265" || ss.Codec == "hevc" {
+				ext = "h265"
+			}
+			filename := filepath.Join(s.outputDir, fmt.Sprintf("%s_%s.%s", ss.CameraID, ss.Stream, ext))
+			fd, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if err != nil {
+				log.Printf("ingest: failed to open file %s: %v", filename, err)
+			} else {
+				bw := bufio.NewWriterSize(fd, 256*1024)
+				st.file = bw
+				st.fd = fd
+				if ss.Codec == "h265" && len(vpsBytes) > 0 {
+					writeNALU(bw, vpsBytes)
+				}
+				if len(spsBytes) > 0 {
+					writeNALU(bw, spsBytes)
+				}
+				if len(ppsBytes) > 0 {
+					writeNALU(bw, ppsBytes)
+				}
+			}
 		}
 
 		isH265 := ss.Codec == "h265" || ss.Codec == "hevc"
@@ -305,7 +309,9 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 	if len(nalu) > 0 {
 		// pion's H264/H265 depacketizers return Annex-B (start code prefixed),
 		// so write the bytes directly — do not add another start code.
-		st.file.Write(nalu)
+		if st.file != nil {
+			st.file.Write(nalu)
+		}
 		if st.tc != nil {
 			if err := st.tc.WriteAnnexB(nalu); err != nil {
 				log.Printf("ingest: transcoder write failed for %s/%s: %v", st.cameraID, st.stream, err)

@@ -11,10 +11,12 @@ services:
       - ./certs:/certs:ro
       - ./test:/test:ro
       - ./api:/api:ro
+    # Archivage des bitstreams: désactivé par défaut. Pour réactiver,
+    # ajouter "--output-dir /output" à la commande ci-dessous et garder
+    # le volume ./output:/output mounté.
     command: >
       --addr :8443
       --token ${AUTH_TOKEN:-changeme}
-      --output-dir /output
       --tls-cert /certs/cert.pem
       --tls-key /certs/key.pem
       --webrtc-public-ips ${WEBRTC_PUBLIC_IPS:-192.168.10.33}

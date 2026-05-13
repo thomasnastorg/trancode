@@ -11,7 +11,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8443", "listen address")
 	token := flag.String("token", "", "auth bearer token")
-	outputDir := flag.String("output-dir", "./output", "directory for output files")
+	outputDir := flag.String("output-dir", "", "directory for archived .h264/.h265 recordings; empty disables archival (default)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file")
 	tlsKey := flag.String("tls-key", "", "TLS key file")
 	webRTCPublicIPs := flag.String("webrtc-public-ips", "", "comma-separated 1:1 NAT IPs advertised in WebRTC ICE host candidates (e.g. 192.168.10.33)")
