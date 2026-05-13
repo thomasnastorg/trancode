@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,8 +22,12 @@ import (
 
 type Config struct {
 	ServerURL string
-	SiteID    string
-	Token     string
+	// SiteID accepts:
+	//   ""  or  "*"            → relay every camera the server exposes
+	//   "site1"                → relay only cameras whose site_id is site1
+	//   "site1,site2,site3"    → relay any camera whose site_id is in the set
+	SiteID string
+	Token  string
 	// ServerCAFile is the path to a PEM file containing the trusted server
 	// certificate (self-signed) or its issuing CA. When set, the relay only
 	// trusts that cert and InsecureSkipVerify is forced to false.
@@ -404,16 +409,41 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 	}
 }
 
+// allowedSites parses Config.SiteID into the set of accepted site_ids.
+// An empty set means "all sites".
+func (r *Relay) allowedSites() map[string]struct{} {
+	raw := strings.TrimSpace(r.cfg.SiteID)
+	if raw == "" || raw == "*" {
+		return nil
+	}
+	out := make(map[string]struct{})
+	for _, s := range strings.Split(raw, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (r *Relay) fetchCameras() ([]*proto.Camera, error) {
 	httpURL := wsToHTTP(r.cfg.ServerURL)
-	// site_id="" or "*" → fetch every camera the server knows about. Useful
-	// when the upstream site identifier rotates (e.g. an in-memory store
-	// that generates a fresh UUID on each restart).
+	allowed := r.allowedSites()
+
+	// When exactly one site is whitelisted, push the filter down to the API
+	// (cheaper response payload). For all-sites or multi-site, fetch every
+	// camera and filter client-side.
 	var url string
-	if r.cfg.SiteID == "" || r.cfg.SiteID == "*" {
-		url = fmt.Sprintf("%s/api/cameras", httpURL)
+	if len(allowed) == 1 {
+		var only string
+		for s := range allowed {
+			only = s
+		}
+		url = fmt.Sprintf("%s/api/cameras?site_id=%s", httpURL, only)
 	} else {
-		url = fmt.Sprintf("%s/api/cameras?site_id=%s", httpURL, r.cfg.SiteID)
+		url = fmt.Sprintf("%s/api/cameras", httpURL)
 	}
 
 	client := &http.Client{
@@ -445,6 +475,18 @@ func (r *Relay) fetchCameras() ([]*proto.Camera, error) {
 	var cameras []*proto.Camera
 	if err := json.NewDecoder(resp.Body).Decode(&cameras); err != nil {
 		return nil, err
+	}
+
+	// Apply the multi-site whitelist client-side when the server returned
+	// everything (no single-site fast path).
+	if len(allowed) > 1 {
+		filtered := cameras[:0]
+		for _, c := range cameras {
+			if _, ok := allowed[c.SiteID]; ok {
+				filtered = append(filtered, c)
+			}
+		}
+		cameras = filtered
 	}
 	return cameras, nil
 }
