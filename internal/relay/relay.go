@@ -406,7 +406,15 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 
 func (r *Relay) fetchCameras() ([]*proto.Camera, error) {
 	httpURL := wsToHTTP(r.cfg.ServerURL)
-	url := fmt.Sprintf("%s/api/cameras?site_id=%s", httpURL, r.cfg.SiteID)
+	// site_id="" or "*" → fetch every camera the server knows about. Useful
+	// when the upstream site identifier rotates (e.g. an in-memory store
+	// that generates a fresh UUID on each restart).
+	var url string
+	if r.cfg.SiteID == "" || r.cfg.SiteID == "*" {
+		url = fmt.Sprintf("%s/api/cameras", httpURL)
+	} else {
+		url = fmt.Sprintf("%s/api/cameras?site_id=%s", httpURL, r.cfg.SiteID)
+	}
 
 	client := &http.Client{
 		Timeout: 10 * time.Second,

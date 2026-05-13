@@ -19,8 +19,10 @@ func main() {
 	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification (disabled when --server-ca is set)")
 	flag.Parse()
 
-	if *siteID == "" {
-		log.Fatal("--site-id is required")
+	// --site-id is optional now. Empty or "*" → relay all cameras the server
+	// exposes (handy when the API regenerates site UUIDs on every restart).
+	if *siteID == "*" {
+		*siteID = ""
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
