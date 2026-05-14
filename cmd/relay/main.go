@@ -15,11 +15,14 @@ func main() {
 	serverURL := flag.String("server", "wss://localhost:8443", "server WebSocket URL")
 	siteID := flag.String("site-id", "", "site identifier")
 	token := flag.String("token", "", "auth bearer token")
-	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification")
+	serverCA := flag.String("server-ca", "", "path to a PEM file with the trusted server certificate (cert pinning)")
+	tlsSkipVerify := flag.Bool("tls-skip-verify", false, "skip TLS certificate verification (disabled when --server-ca is set)")
 	flag.Parse()
 
-	if *siteID == "" {
-		log.Fatal("--site-id is required")
+	// --site-id is optional now. Empty or "*" → relay all cameras the server
+	// exposes (handy when the API regenerates site UUIDs on every restart).
+	if *siteID == "*" {
+		*siteID = ""
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -37,6 +40,7 @@ func main() {
 		ServerURL:     *serverURL,
 		SiteID:        *siteID,
 		Token:         *token,
+		ServerCAFile:  *serverCA,
 		TLSSkipVerify: *tlsSkipVerify,
 	})
 

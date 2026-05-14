@@ -116,7 +116,8 @@ func main() {
 		}
 
 		if len(nalu) > 0 {
-			if err := writeNALU(out, nalu); err != nil {
+			// pion depacketizers already emit Annex-B (start code prefixed)
+			if _, err := out.Write(nalu); err != nil {
 				log.Fatalf("write: %v", err)
 			}
 		}

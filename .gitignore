@@ -1,0 +1,19 @@
+# Local-only notes (contain credentials and lab IPs)
+CLAUDE.md
+
+# Generated recording output
+output/
+
+# Local TLS keypair (dev cert + private key, must not be shared)
+certs/
+
+# Build artifacts
+/server
+/relay
+/consumer
+/bench
+/wstest
+
+# Editor/system noise
+.DS_Store
+*.swp

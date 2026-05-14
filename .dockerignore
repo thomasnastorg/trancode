@@ -1,0 +1,7 @@
+# Keep the docker build context tiny — without this, ./output (which can be
+# hundreds of GB of raw bitstreams) gets sent to the docker daemon on every
+# build and the build effectively hangs.
+output/
+.git/
+*.log
+.DS_Store

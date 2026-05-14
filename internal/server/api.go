@@ -32,6 +32,13 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "id, site_id, main_url, and sub_url are required", http.StatusBadRequest)
 		return
 	}
+	if cam.Type == "" {
+		cam.Type = proto.CameraTypeCamera
+	}
+	if cam.Type != proto.CameraTypeCamera && cam.Type != proto.CameraTypeIntercom {
+		http.Error(w, "type must be 'camera' or 'intercom'", http.StatusBadRequest)
+		return
+	}
 	if err := s.store.Add(&cam); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return

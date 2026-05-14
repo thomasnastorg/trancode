@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/gorilla/websocket"
+	"github.com/itproject-dev/trancode/internal/transcoder"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 )
@@ -19,19 +20,23 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
 var startCode = []byte{0x00, 0x00, 0x00, 0x01}
 
 type streamState struct {
-	cameraID string
-	stream   string
-	codec    string
+	cameraID   string
+	stream     string
+	codec      string
 	depackH264 *codecs.H264Packet
 	depackH265 *codecs.H265Packet
-	file     *bufio.Writer
-	fd       *os.File
-	key      StreamKey
+	file       *bufio.Writer
+	fd         *os.File
+	key        StreamKey
+	tc         *transcoder.Transcoder
+	// audioTrack is set for audio streamStates; video streamStates leave it nil.
+	audioTrack *KeyframeTrack
 }
 
 func writeNALU(w io.Writer, nalu []byte) error {
@@ -116,6 +121,7 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			Index    uint8  `json:"index"`
 			CameraID string `json:"camera_id"`
 			Stream   string `json:"stream"`
+			Kind     string `json:"kind"`
 			Codec    string `json:"codec"`
 			SPS      string `json:"sps"`
 			PPS      string `json:"pps"`
@@ -130,24 +136,28 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			s.closeStream(old)
 		}
 
-		ext := "h264"
-		if ss.Codec == "h265" || ss.Codec == "hevc" {
-			ext = "h265"
-		}
-		filename := filepath.Join(s.outputDir, fmt.Sprintf("%s_%s.%s", ss.CameraID, ss.Stream, ext))
-		fd, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err != nil {
-			log.Printf("ingest: failed to open file %s: %v", filename, err)
+		if ss.Kind == "audio" {
+			key := StreamKey{CameraID: ss.CameraID, Stream: ss.Stream}
+			entry, err := s.tracks.RegisterAudio(key, ss.Codec)
+			if err != nil {
+				log.Printf("ingest: audio register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
+				return
+			}
+			streams[ss.Index] = &streamState{
+				cameraID:   ss.CameraID,
+				stream:     ss.Stream,
+				codec:      ss.Codec,
+				key:        key,
+				audioTrack: entry.AudioTrack,
+			}
+			log.Printf("audio stream started: %s/%s (index=%d, codec=%s)", ss.CameraID, ss.Stream, ss.Index, ss.Codec)
 			return
 		}
-		bw := bufio.NewWriterSize(fd, 256*1024)
 
 		st := &streamState{
 			cameraID: ss.CameraID,
 			stream:   ss.Stream,
 			codec:    ss.Codec,
-			file:     bw,
-			fd:       fd,
 			key:      StreamKey{CameraID: ss.CameraID, Stream: ss.Stream},
 		}
 
@@ -164,26 +174,79 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			vpsBytes, _ = base64.StdEncoding.DecodeString(ss.VPS)
 		}
 
-		if ss.Codec == "h265" && len(vpsBytes) > 0 {
-			writeNALU(bw, vpsBytes)
-		}
-		if len(spsBytes) > 0 {
-			writeNALU(bw, spsBytes)
-		}
-		if len(ppsBytes) > 0 {
-			writeNALU(bw, ppsBytes)
+		// Archival to disk is opt-in (--output-dir=""): when enabled, open
+		// the raw bitstream file and seed it with VPS/SPS/PPS so the
+		// resulting .h264/.h265 is decodable without external context.
+		if s.outputDir != "" {
+			ext := "h264"
+			if ss.Codec == "h265" || ss.Codec == "hevc" {
+				ext = "h265"
+			}
+			filename := filepath.Join(s.outputDir, fmt.Sprintf("%s_%s.%s", ss.CameraID, ss.Stream, ext))
+			fd, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if err != nil {
+				log.Printf("ingest: failed to open file %s: %v", filename, err)
+			} else {
+				bw := bufio.NewWriterSize(fd, 256*1024)
+				st.file = bw
+				st.fd = fd
+				if ss.Codec == "h265" && len(vpsBytes) > 0 {
+					writeNALU(bw, vpsBytes)
+				}
+				if len(spsBytes) > 0 {
+					writeNALU(bw, spsBytes)
+				}
+				if len(ppsBytes) > 0 {
+					writeNALU(bw, ppsBytes)
+				}
+			}
 		}
 
-		s.registry.Register(&StreamInfo{
-			Key:   st.key,
-			Codec: ss.Codec,
-			SPS:   spsBytes,
-			PPS:   ppsBytes,
-			VPS:   vpsBytes,
-		})
+		isH265 := ss.Codec == "h265" || ss.Codec == "hevc"
+
+		// Register the WebRTC track. H.264 passthrough for camera-produced
+		// streams (works with browser hardware decoders). VP8 for the
+		// transcoded path — H.264 forces exact SPS-to-SDP matching that
+		// hardware decoders enforce; VP8 has no such negotiation.
+		trackCodec := "h264"
+		if isH265 {
+			trackCodec = "vp8"
+		}
+		entry, err := s.tracks.Register(st.key, trackCodec)
+		if err != nil {
+			log.Printf("ingest: track register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
+			st.fd.Close()
+			return
+		}
+		track := entry.Track
+
+		if isH265 {
+			tc, err := transcoder.New(transcoder.Config{
+				Label:       fmt.Sprintf("%s/%s", ss.CameraID, ss.Stream),
+				Height:      s.transcodeHeight,
+				BitrateKbps: s.transcodeBitrate,
+				FPS:         s.transcodeFPS,
+				OnPacket: func(pkt *rtp.Packet) {
+					if err := track.WriteRTP(pkt); err != nil && err != io.ErrClosedPipe {
+						log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
+					}
+				},
+			})
+			if err != nil {
+				log.Printf("ingest: failed to start transcoder for %s/%s: %v — H.265 stream won't be browser-playable", ss.CameraID, ss.Stream, err)
+				s.tracks.Unregister(st.key)
+				st.fd.Close()
+				return
+			}
+			st.tc = tc
+		}
 
 		streams[ss.Index] = st
-		log.Printf("stream started: %s/%s (index=%d, %s auto-detected)", ss.CameraID, ss.Stream, ss.Index, ss.Codec)
+		served := "h264-passthrough"
+		if isH265 {
+			served = "h264-transcoded"
+		}
+		log.Printf("stream started: %s/%s (index=%d, src=%s, %s)", ss.CameraID, ss.Stream, ss.Index, ss.Codec, served)
 
 	case "stream_stop":
 		var ss struct {
@@ -210,11 +273,30 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 		return
 	}
 
-	s.registry.Publish(st.key, rtpData)
-
 	var pkt rtp.Packet
 	if err := pkt.Unmarshal(rtpData); err != nil {
 		return
+	}
+
+	// Audio path: forward the RTP straight to the audio track. No depack,
+	// no archival yet.
+	if st.audioTrack != nil {
+		if err := st.audioTrack.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
+			log.Printf("audio track write %s/%s: %v", st.cameraID, st.stream, err)
+		}
+		return
+	}
+
+	// H.264 passthrough: write the original RTP to the WebRTC track directly.
+	// H.265: the transcoder produces H.264 RTP via its OnPacket callback,
+	// so we feed it Annex-B and let it write to the track itself.
+	if st.tc == nil {
+		entry := s.tracks.Get(st.key)
+		if entry != nil {
+			if err := entry.Track.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
+				log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
+			}
+		}
 	}
 
 	var nalu []byte
@@ -225,14 +307,36 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 	}
 
 	if len(nalu) > 0 {
-		writeNALU(st.file, nalu)
+		// pion's H264/H265 depacketizers return Annex-B (start code prefixed),
+		// so write the bytes directly — do not add another start code.
+		if st.file != nil {
+			st.file.Write(nalu)
+		}
+		if st.tc != nil {
+			if err := st.tc.WriteAnnexB(nalu); err != nil {
+				log.Printf("ingest: transcoder write failed for %s/%s: %v", st.cameraID, st.stream, err)
+			}
+		}
 	}
 }
 
 func (s *Server) closeStream(st *streamState) {
-	s.registry.Unregister(st.key)
-	st.file.Flush()
-	st.fd.Close()
+	if st.audioTrack != nil {
+		// Audio streams share the StreamKey with their video sibling — only
+		// unregister at the key level when the video side goes away.
+		return
+	}
+	s.tracks.Unregister(st.key)
+	if st.tc != nil {
+		st.tc.Close()
+		st.tc = nil
+	}
+	if st.file != nil {
+		st.file.Flush()
+	}
+	if st.fd != nil {
+		st.fd.Close()
+	}
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
@@ -240,5 +344,8 @@ func (s *Server) checkAuth(r *http.Request) bool {
 		return true
 	}
 	auth := r.Header.Get("Authorization")
-	return auth == "Bearer "+s.token
+	if auth == "Bearer "+s.token {
+		return true
+	}
+	return r.URL.Query().Get("token") == s.token
 }

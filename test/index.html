@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Trancode - Live (WebRTC)</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #1a1a2e; color: #eee; font-family: system-ui, sans-serif; }
+    header { padding: 1rem; background: #16213e; border-bottom: 1px solid #0f3460; display: flex; align-items: center; gap: 1rem; }
+    header h1 { font-size: 1.2rem; font-weight: 600; }
+    .status { font-size: 0.8rem; padding: 0.2rem 0.6rem; border-radius: 4px; background: #333; }
+    .status.ok { background: #1b5e20; }
+    .status.err { background: #b71c1c; }
+    /* Auto-fit grid that sizes columns down so every camera fits in the
+       viewport without the user having to scroll, even with 5+ feeds. */
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0.5rem; padding: 0.5rem; align-content: start; }
+    .card { background: #16213e; border-radius: 6px; overflow: hidden; border: 1px solid #0f3460; display: flex; flex-direction: column; }
+    .card-header { padding: 0.35rem 0.5rem; display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; border-bottom: 1px solid #0f3460; gap: 0.3rem; }
+    .card-header .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .card-header .info { color: #aaa; font-size: 0.7rem; display: flex; gap: 0.25rem; align-items: center; flex-shrink: 0; }
+    .video-wrap { position: relative; }
+    /* Keep 16:9 so the page height stays predictable regardless of stream resolution. */
+    .card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
+    .video-overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.75); color: #eee; font-size: 0.85rem; text-align: center; padding: 1rem; }
+    .video-overlay.show { display: flex; }
+    .controls { padding: 0.3rem 0.5rem; display: flex; gap: 0.3rem; align-items: center; font-size: 0.7rem; border-top: 1px solid #0f3460; }
+    .controls select { background: #0f3460; color: #eee; border: none; padding: 0.15rem 0.3rem; border-radius: 4px; font-size: 0.7rem; }
+    .controls .stats { margin-left: auto; color: #888; font-size: 0.65rem; }
+    .iconbtn { background: #0f3460; color: #aaa; border: none; padding: 0.15rem 0.35rem; border-radius: 4px; font-size: 0.75rem; cursor: pointer; line-height: 1; }
+    .iconbtn:disabled { opacity: 0.3; cursor: not-allowed; }
+    .iconbtn.on { background: #2e7d32; color: #fff; }
+    .iconbtn.recording { background: #b71c1c; color: #fff; }
+    .iconbtn.danger:hover { background: #b71c1c; color: #fff; }
+    .badge { padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; font-weight: 600; }
+    .badge.live { background: #2e7d32; }
+    .badge.off { background: #555; }
+    .badge.err { background: #b71c1c; }
+    .badge.intercom { background: #6a1b9a; }
+    .badge.camera { background: #1565c0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Trancode Live (WebRTC)</h1>
+    <span id="server-status" class="status">Connexion...</span>
+  </header>
+  <div id="grid" class="grid"></div>
+
+  <script>
+    const SERVER = location.origin;
+    const TOKEN = 'secret';
+
+    const grid = document.getElementById('grid');
+    const serverStatus = document.getElementById('server-status');
+
+    async function fetchCameras() {
+      const res = await fetch(`${SERVER}/api/cameras?token=${TOKEN}`);
+      if (!res.ok) throw new Error(`API ${res.status}`);
+      return res.json();
+    }
+
+    class WebRTCPlayer {
+      constructor(videoEl, cameraId, stream, onState) {
+        this.videoEl = videoEl;
+        this.cameraId = cameraId;
+        this.stream = stream;
+        this.onState = onState;
+        this.pc = null;
+        this.bytesAtLastSample = 0;
+        this.statsInterval = null;
+      }
+
+      async start() {
+        this.pc = new RTCPeerConnection({
+          // LAN-only: host candidates are sufficient since the server
+          // advertises its public LAN IP via NAT 1:1.
+          iceServers: [],
+        });
+
+        // Recv video + audio. Audio only delivers RTP when the camera
+        // exposes a PCMU track (visiophone main/sub, dome with audio).
+        this.pc.addTransceiver('video', { direction: 'recvonly' });
+        this.pc.addTransceiver('audio', { direction: 'recvonly' });
+
+        this.pc.ontrack = (ev) => {
+          const [remoteStream] = ev.streams;
+          this.videoEl.srcObject = remoteStream;
+        };
+
+        this.pc.onconnectionstatechange = () => {
+          this.onState && this.onState(this.pc.connectionState);
+        };
+
+        const offer = await this.pc.createOffer();
+        await this.pc.setLocalDescription(offer);
+
+        // Non-trickle: wait for ICE gathering to complete before sending the offer
+        await this.iceGatheringDone();
+
+        const res = await fetch(
+          `${SERVER}/api/webrtc/${this.cameraId}/${this.stream}?token=${TOKEN}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sdp: this.pc.localDescription.sdp }),
+          }
+        );
+        if (!res.ok) {
+          const body = await res.text();
+          throw new Error(`signaling ${res.status}: ${body}`);
+        }
+        const { sdp } = await res.json();
+        await this.pc.setRemoteDescription({ type: 'answer', sdp });
+
+        this.startStatsLoop();
+      }
+
+      iceGatheringDone() {
+        if (this.pc.iceGatheringState === 'complete') return Promise.resolve();
+        return new Promise((resolve) => {
+          const onStateChange = () => {
+            if (this.pc.iceGatheringState === 'complete') {
+              this.pc.removeEventListener('icegatheringstatechange', onStateChange);
+              resolve();
+            }
+          };
+          this.pc.addEventListener('icegatheringstatechange', onStateChange);
+        });
+      }
+
+      startStatsLoop() {
+        let lastBytes = 0;
+        let lastTs = performance.now();
+        this.statsInterval = setInterval(async () => {
+          if (!this.pc) return;
+          const stats = await this.pc.getStats();
+          let bytes = 0;
+          stats.forEach((r) => {
+            if (r.type === 'inbound-rtp' && r.kind === 'video') {
+              bytes = r.bytesReceived || 0;
+            }
+          });
+          const now = performance.now();
+          const kbps = ((bytes - lastBytes) * 8) / (now - lastTs);
+          lastBytes = bytes;
+          lastTs = now;
+          this.onStats && this.onStats(kbps);
+        }, 1000);
+      }
+
+      stop() {
+        if (this.statsInterval) {
+          clearInterval(this.statsInterval);
+          this.statsInterval = null;
+        }
+        if (this.pc) {
+          try { this.pc.close(); } catch (e) {}
+          this.pc = null;
+        }
+        try {
+          this.videoEl.pause();
+          this.videoEl.srcObject = null;
+        } catch (e) {}
+      }
+    }
+
+    function createCard(cam) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const typeBadgeClass = cam.type === 'intercom' ? 'intercom' : 'camera';
+      const typeLabel = cam.type === 'intercom' ? 'INTERPHONE' : 'CAMÉRA';
+      card.innerHTML = `
+        <div class="card-header">
+          <span class="name">${cam.name} (${cam.id})</span>
+          <span class="info">
+            <span class="badge ${typeBadgeClass}">${typeLabel}</span>
+            <span class="badge off" id="res-${cam.id}">-</span>
+            <span class="badge off" id="state-${cam.id}">init</span>
+            <button class="iconbtn danger" id="del-${cam.id}" title="Supprimer cette caméra">🗑️</button>
+          </span>
+        </div>
+        <div class="video-wrap">
+          <video id="video-${cam.id}" autoplay muted playsinline></video>
+          <div class="video-overlay" id="overlay-${cam.id}"></div>
+        </div>
+        <div class="controls">
+          <select id="stream-${cam.id}">
+            <option value="sub">Sub</option>
+            <option value="main">Main</option>
+          </select>
+          <button class="iconbtn" id="sound-${cam.id}" title="Activer le son" disabled>🔇</button>
+          ${cam.type === 'intercom' ? `<button class="iconbtn" id="mic-${cam.id}" title="Activer le micro (parler)" disabled>🎤</button>` : ''}
+          <span class="stats" id="stats-${cam.id}">— kbps</span>
+        </div>
+      `;
+      grid.appendChild(card);
+
+      const videoEl = document.getElementById(`video-${cam.id}`);
+      const selectEl = document.getElementById(`stream-${cam.id}`);
+      const statsEl = document.getElementById(`stats-${cam.id}`);
+      const stateEl = document.getElementById(`state-${cam.id}`);
+      const resEl = document.getElementById(`res-${cam.id}`);
+      const overlayEl = document.getElementById(`overlay-${cam.id}`);
+      const soundBtn = document.getElementById(`sound-${cam.id}`);
+      const micBtn = cam.type === 'intercom' ? document.getElementById(`mic-${cam.id}`) : null;
+      const delBtn = document.getElementById(`del-${cam.id}`);
+
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`Supprimer la caméra "${cam.name}" (${cam.id}) ?`)) return;
+        const res = await fetch(`${SERVER}/api/cameras/${encodeURIComponent(cam.id)}?token=${TOKEN}`, {
+          method: 'DELETE',
+        });
+        if (!res.ok && res.status !== 404) {
+          alert(`Suppression échouée (HTTP ${res.status})`);
+          return;
+        }
+        if (player) player.stop();
+        delete window.__players[`${cam.id}/sub`];
+        delete window.__players[`${cam.id}/main`];
+        card.remove();
+      });
+
+      // Sound off by default; clicking it unmutes (also satisfies browsers'
+      // autoplay-with-audio policy which requires a user gesture).
+      videoEl.muted = true;
+      soundBtn.addEventListener('click', () => {
+        videoEl.muted = !videoEl.muted;
+        soundBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+        soundBtn.classList.toggle('on', !videoEl.muted);
+      });
+
+      if (micBtn) {
+        micBtn.addEventListener('click', async () => {
+          // Phase 2 (talkback to Hikvision via ISAPI) — not wired yet.
+          // The button captures the mic so we can already see the intent
+          // and verify permissions UX, but nothing is sent to the camera yet.
+          if (micBtn.classList.contains('recording')) {
+            micBtn.classList.remove('recording');
+            micBtn.textContent = '🎤';
+            if (player && player._micStream) {
+              player._micStream.getTracks().forEach(t => t.stop());
+              player._micStream = null;
+            }
+            return;
+          }
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (player) player._micStream = stream;
+            micBtn.classList.add('recording');
+            micBtn.textContent = '🔴';
+            console.log('mic capture started (talkback not implemented yet)');
+          } catch (e) {
+            console.error('mic access denied:', e);
+          }
+        });
+      }
+
+      videoEl.addEventListener('loadedmetadata', () => {
+        if (videoEl.videoWidth && videoEl.videoHeight) {
+          resEl.textContent = `${videoEl.videoWidth}×${videoEl.videoHeight}`;
+          resEl.className = 'badge live';
+        }
+      });
+      videoEl.addEventListener('resize', () => {
+        if (videoEl.videoWidth && videoEl.videoHeight) {
+          resEl.textContent = `${videoEl.videoWidth}×${videoEl.videoHeight}`;
+          resEl.className = 'badge live';
+        }
+      });
+
+      let player = null;
+      window.__players = window.__players || {};
+
+      async function startStream(stream) {
+        if (player) player.stop();
+        overlayEl.classList.remove('show');
+        stateEl.textContent = '...';
+        stateEl.className = 'badge off';
+        resEl.textContent = '-';
+        resEl.className = 'badge off';
+        statsEl.textContent = '— kbps';
+
+        // Reset audio controls between stream switches.
+        soundBtn.disabled = true;
+        soundBtn.classList.remove('on');
+        soundBtn.textContent = '🔇';
+        videoEl.muted = true;
+        if (micBtn) {
+          micBtn.disabled = true;
+          micBtn.classList.remove('recording');
+          micBtn.textContent = '🎤';
+        }
+
+        player = new WebRTCPlayer(videoEl, cam.id, stream, (state) => {
+          stateEl.textContent = state;
+          stateEl.className = `badge ${state === 'connected' ? 'live' : state === 'failed' ? 'err' : 'off'}`;
+          if (state === 'connected') {
+            soundBtn.disabled = false;
+            if (micBtn) micBtn.disabled = false;
+          }
+        });
+        player.onStats = (kbps) => {
+          statsEl.textContent = `${kbps.toFixed(0)} kbps · ${stream}`;
+        };
+        try {
+          await player.start();
+          window.__players[`${cam.id}/${stream}`] = player;
+        } catch (e) {
+          console.error(`start ${cam.id}/${stream}:`, e);
+          overlayEl.textContent = e.message;
+          overlayEl.classList.add('show');
+          stateEl.textContent = 'erreur';
+          stateEl.className = 'badge err';
+        }
+      }
+
+      selectEl.addEventListener('change', () => startStream(selectEl.value));
+      startStream('sub');
+    }
+
+    async function init() {
+      try {
+        const cameras = await fetchCameras();
+        serverStatus.textContent = `${cameras.length} caméra(s)`;
+        serverStatus.classList.add('ok');
+
+        if (cameras.length === 0) {
+          grid.innerHTML = '<p style="padding:2rem;text-align:center;color:#888;">Aucune caméra enregistrée</p>';
+          return;
+        }
+
+        for (const cam of cameras) createCard(cam);
+      } catch (e) {
+        serverStatus.textContent = `Erreur: ${e.message}`;
+        serverStatus.classList.add('err');
+        console.error(e);
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
