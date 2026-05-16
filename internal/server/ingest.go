@@ -204,14 +204,15 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 
 		isH265 := ss.Codec == "h265" || ss.Codec == "hevc"
 
-		// Register the WebRTC track. H.264 passthrough for camera-produced
-		// streams (works with browser hardware decoders). VP8 for the
-		// transcoded path — H.264 forces exact SPS-to-SDP matching that
-		// hardware decoders enforce; VP8 has no such negotiation.
+		// Register the WebRTC track. Both passthrough (camera-emitted H264)
+		// and transcoded (libx264 from HEVC) use H.264 Constrained Baseline 3.1.
+		// For the passthrough path, cameras already emit Baseline-compatible
+		// bitstreams that decode under Constrained Baseline. For the transcoded
+		// path, libx264 with `-profile:v baseline` produces a bit-exact match
+		// of the SDP profile-level-id=42e01f (cf. transcoder.go).
+		// H.264 is also the only path that has hardware encoder support if a
+		// GPU is added later (NVENC / QSV / VAAPI all support H.264 baseline).
 		trackCodec := "h264"
-		if isH265 {
-			trackCodec = "vp8"
-		}
 		entry, err := s.tracks.Register(st.key, trackCodec)
 		if err != nil {
 			log.Printf("ingest: track register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
