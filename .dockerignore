@@ -2,6 +2,8 @@
 # hundreds of GB of raw bitstreams) gets sent to the docker daemon on every
 # build and the build effectively hangs.
 output/
+data/
+logs/
 .git/
 *.log
 .DS_Store

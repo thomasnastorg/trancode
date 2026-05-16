@@ -57,11 +57,19 @@ type Config struct {
 	TranscodeHeight     int
 	TranscodeBitrateKps int
 	TranscodeFPS        int
+
+	// StorePath is the JSON file used to persist the camera registry across
+	// restarts. Empty disables persistence (cameras live only in memory).
+	StorePath string
 }
 
 func New(cfg Config) (*Server, error) {
+	store, err := NewStoreFromFile(cfg.StorePath)
+	if err != nil {
+		return nil, fmt.Errorf("init camera store: %w", err)
+	}
 	s := &Server{
-		store:            NewStore(),
+		store:            store,
 		tracks:           NewTrackRegistry(),
 		token:            cfg.Token,
 		outputDir:        cfg.OutputDir,

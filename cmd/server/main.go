@@ -2,9 +2,12 @@ package main
 
 import (
 	"flag"
+	"io"
 	"log"
+	"os"
 	"strings"
 
+	"github.com/itproject-dev/trancode/internal/logging"
 	"github.com/itproject-dev/trancode/internal/server"
 )
 
@@ -19,7 +22,19 @@ func main() {
 	transcodeHeight := flag.Int("transcode-height", 540, "output height for H.265 transcoded streams (width auto from aspect)")
 	transcodeBitrate := flag.Int("transcode-bitrate-kbps", 1500, "target VP8 bitrate in kbps for transcoded streams")
 	transcodeFPS := flag.Int("transcode-fps", 20, "output frame rate for transcoded streams")
+	storePath := flag.String("store-path", "/data/cameras.json", "path to JSON file used to persist registered cameras; empty disables persistence")
+	logDir := flag.String("log-dir", "/logs", "directory for daily-rotated transcoder log files; empty disables file logging")
+	logRetentionDays := flag.Int("log-retention-days", 7, "number of daily log files to keep before deletion")
 	flag.Parse()
+
+	if *logDir != "" {
+		rot, err := logging.NewDailyRotator(*logDir, "trancode", *logRetentionDays)
+		if err != nil {
+			log.Fatalf("init log rotator: %v", err)
+		}
+		log.SetOutput(io.MultiWriter(os.Stderr, rot))
+		log.Printf("logging: writing daily logs to %s (retention=%d days)", *logDir, *logRetentionDays)
+	}
 
 	var publicIPs []string
 	if s := strings.TrimSpace(*webRTCPublicIPs); s != "" {
@@ -41,6 +56,7 @@ func main() {
 		TranscodeHeight:     *transcodeHeight,
 		TranscodeBitrateKps: *transcodeBitrate,
 		TranscodeFPS:        *transcodeFPS,
+		StorePath:           *storePath,
 	})
 	if err != nil {
 		log.Fatal(err)

@@ -4,6 +4,10 @@ CLAUDE.md
 # Generated recording output
 output/
 
+# Persistent runtime state and rotating logs (created by docker compose)
+data/
+logs/
+
 # Local TLS keypair (dev cert + private key, must not be shared)
 certs/
 

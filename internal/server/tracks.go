@@ -49,10 +49,15 @@ func (r *TrackRegistry) Register(key StreamKey, codec string) (*TrackEntry, erro
 	var cap webrtc.RTPCodecCapability
 	switch codec {
 	case "h264":
+		// We advertise Constrained Baseline (42e01f) rather than plain Baseline
+		// (42001f) because that's what current iOS/Chrome clients offer; Pion
+		// matches profile-level-id byte-for-byte (h264.go profileLevelIDMatches).
+		// Hikvision cameras emit Baseline-compatible bitstreams that decode fine
+		// under Constrained Baseline — same syntax, stricter subset.
 		cap = webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeH264,
 			ClockRate:   90000,
-			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
 		}
 	case "vp8":
 		cap = webrtc.RTPCodecCapability{
