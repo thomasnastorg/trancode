@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -34,6 +35,11 @@ type KeyframeTrack struct {
 	currentAU    []*rtp.Packet
 	currentIsKey bool
 	keyframeAU   []*rtp.Packet
+
+	// writeRTPCalls counts every call to WriteRTP (i.e. every packet the
+	// upstream ingest fed to this track). Compare against PacketsSent (which
+	// counts successful pion writer hops) to localise where media is dropped.
+	writeRTPCalls atomic.Uint64
 }
 
 type kfBinding struct {
@@ -57,6 +63,12 @@ type kfBinding struct {
 	nextReplaySeq uint16
 	seqOffset     uint16
 	seqOffsetSet  bool
+
+	// packetsSent counts RTP packets successfully written to this binding's
+	// writer (replay + live, both video and audio depending on track kind).
+	// Used by handleWebRTCOffer to disambiguate "client closed without media"
+	// from "server never produced media" during the first ~2 s of a session.
+	packetsSent atomic.Uint64
 }
 
 func NewKeyframeTrack(codec webrtc.RTPCodecCapability, codecID, id, streamID string) *KeyframeTrack {
@@ -125,11 +137,13 @@ func (k *KeyframeTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 // receive a replay of the latest cached keyframe AU first, then this live
 // packet.
 func (k *KeyframeTrack) WriteRTP(pkt *rtp.Packet) error {
+	k.writeRTPCalls.Add(1)
 	stored := &rtp.Packet{Header: pkt.Header, Payload: append([]byte(nil), pkt.Payload...)}
 
 	type pending struct {
 		b      *kfBinding
 		replay []*rtp.Packet
+		skip   bool
 	}
 
 	k.mu.Lock()
@@ -148,15 +162,25 @@ func (k *KeyframeTrack) WriteRTP(pkt *rtp.Packet) error {
 	todos := make([]pending, 0, len(k.bindings))
 	for _, b := range k.bindings {
 		t := pending{b: b}
-		if b.needsBootstrap && len(k.keyframeAU) > 0 {
-			t.replay = append([]*rtp.Packet(nil), k.keyframeAU...)
-			b.needsBootstrap = false
+		if b.needsBootstrap {
+			if len(k.keyframeAU) > 0 {
+				t.replay = append([]*rtp.Packet(nil), k.keyframeAU...)
+				b.needsBootstrap = false
+			} else {
+				// Stay silent until a keyframe is cached — sending live
+				// P-frames before any IDR drops the decoder into an
+				// unrecoverable state (black screen / infinite loading).
+				t.skip = true
+			}
 		}
 		todos = append(todos, t)
 	}
 	k.mu.Unlock()
 
 	for _, t := range todos {
+		if t.skip {
+			continue
+		}
 		if len(t.replay) > 0 {
 			// Rewrite replay timestamps to one full frame period (~3600 at
 			// 90kHz/25fps) before the live TS — close enough not to look
@@ -196,6 +220,9 @@ func (b *kfBinding) writeReplay(pkt *rtp.Packet, ts uint32) error {
 	h.Timestamp = ts
 	b.nextReplaySeq++
 	_, err := b.writer.WriteRTP(&h, pkt.Payload)
+	if err == nil {
+		b.packetsSent.Add(1)
+	}
 	return err
 }
 
@@ -212,7 +239,41 @@ func (b *kfBinding) writeLive(pkt *rtp.Packet) error {
 	h.PayloadType = uint8(b.payloadType)
 	h.SequenceNumber = pkt.SequenceNumber + b.seqOffset
 	_, err := b.writer.WriteRTP(&h, pkt.Payload)
+	if err == nil {
+		b.packetsSent.Add(1)
+	}
 	return err
+}
+
+// PacketsSent returns the cumulative number of RTP packets successfully
+// written across every currently-bound subscriber. Snapshot the value before
+// adding a new subscriber and again ~2 s later to detect "0 RTP delivered"
+// regressions per session (single-user diagnostic; concurrent subscribers
+// share the same counter).
+func (k *KeyframeTrack) PacketsSent() uint64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var total uint64
+	for _, b := range k.bindings {
+		total += b.packetsSent.Load()
+	}
+	return total
+}
+
+// WriteRTPCalls returns the cumulative number of WriteRTP invocations the
+// upstream ingest has made on this track. Used jointly with PacketsSent: a
+// fast-growing WriteRTPCalls with PacketsSent stuck at 0 means pion's writer
+// is silently rejecting packets (subscriber not bound yet, SRTP not ready,
+// etc.). Both at 0 means the upstream isn't feeding this track at all.
+func (k *KeyframeTrack) WriteRTPCalls() uint64 {
+	return k.writeRTPCalls.Load()
+}
+
+// BindingsCount returns how many subscribers are currently bound.
+func (k *KeyframeTrack) BindingsCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.bindings)
 }
 
 // --- helpers ---

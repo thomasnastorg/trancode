@@ -10,11 +10,22 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 	"github.com/itproject-dev/trancode/internal/transcoder"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+)
+
+// ingestPacketsRecv counts every binary frame handleIngestData receives
+// from the relay WS. ingestPacketsDroppedUnknownIdx counts those whose
+// stream index isn't in the per-connection streams map (= silently lost
+// before reaching any track). Sampled log lines fire every 500 packets so
+// we can spot "indexes never registered" without log spam.
+var (
+	ingestPacketsRecv             atomic.Uint64
+	ingestPacketsDroppedUnknownIdx atomic.Uint64
 )
 
 var upgrader = websocket.Upgrader{
@@ -269,9 +280,22 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 	index := msg[0]
 	rtpData := msg[1:]
 
+	total := ingestPacketsRecv.Add(1)
 	st, exists := streams[index]
 	if !exists {
+		dropped := ingestPacketsDroppedUnknownIdx.Add(1)
+		if dropped%500 == 1 {
+			known := make([]uint8, 0, len(streams))
+			for k := range streams {
+				known = append(known, k)
+			}
+			log.Printf("ingest: dropped packet index=%d (unknown) dropped_total=%d known_indices=%v", index, dropped, known)
+		}
 		return
+	}
+	if total%500 == 1 {
+		log.Printf("ingest: routed packet index=%d %s/%s tc_set=%v audio=%v total=%d",
+			index, st.cameraID, st.stream, st.tc != nil, st.audioTrack != nil, total)
 	}
 
 	var pkt rtp.Packet
