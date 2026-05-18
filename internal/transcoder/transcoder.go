@@ -1,19 +1,27 @@
 // Package transcoder converts a live H.265 (HEVC) Annex-B NAL stream into
-// VP8 RTP packets via an ffmpeg subprocess.
+// H.264 RTP packets via an ffmpeg subprocess.
 //
-// We use VP8 (not H.264) for the transcoded path because H.264 forces us to
-// match the SPS bytes exactly to the SDP-negotiated profile-level-id, and
-// hardware decoders (notably Chrome/Vivaldi's VideoToolbox on macOS) silently
-// refuse to decode any stream whose actual SPS doesn't match the advertised
-// profile. VP8 has no such profile/level negotiation: every WebRTC stack
-// supports the same VP8, no SPS/PPS, no FU-A.
+// We use H.264 Constrained Baseline 3.1 (profile-level-id=42e01f) because :
+//   - It's universally supported by browser WebRTC stacks (hardware decode on
+//     Safari/iOS, Chrome, Firefox, Edge).
+//   - We control libx264's output, so the SPS bytes are predictable and
+//     bit-exact match the SDP `profile-level-id=42e01f` advertised in tracks.go.
+//   - Hardware encoders (NVENC / QSV / VAAPI) all support H.264 baseline,
+//     so this code path is GPU-ready without further changes.
+//
+// The historical comment said H.264 was avoided because cameras emit SPS bytes
+// that don't match SDP — but that was for the PASSTHROUGH path (raw camera
+// bitstream). Here we re-encode, so we own the SPS. libx264 with
+// `-profile:v baseline -level 3.1` produces constraint_set0/1/2 = 1 →
+// profile-level-id = 42e01f exactly. No mismatch.
 //
 // Input: HEVC Annex-B NAL units written via WriteAnnexB.
-// Output: VP8 RTP packets (RFC 7741) delivered to the OnPacket callback.
+// Output: H.264 RTP packets (RFC 6184, single-NAL + FU-A) delivered to
+// the OnPacket callback.
 package transcoder
 
 import (
-	"encoding/binary"
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -28,12 +36,12 @@ import (
 )
 
 const (
-	rtpPayloadType = 96
+	rtpPayloadType = 102 // dynamic; must match the PT registered for H264 in tracks.go
 	rtpClockRate   = 90000
 	rtpMTU         = 1200
 )
 
-// Transcoder wraps an ffmpeg HEVC->VP8 subprocess.
+// Transcoder wraps an ffmpeg HEVC->H.264 subprocess.
 type Transcoder struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -42,9 +50,11 @@ type Transcoder struct {
 	label    string
 	onPacket func(pkt *rtp.Packet)
 
-	payloader codecs.VP8Payloader
+	payloader codecs.H264Payloader
 	ssrc      uint32
 	seq       uint16
+
+	fps int
 
 	writeMu sync.Mutex
 	closed  bool
@@ -81,14 +91,14 @@ func New(cfg Config) (*Transcoder, error) {
 
 	bitrate := fmt.Sprintf("%dk", cfg.BitrateKbps)
 	maxrate := fmt.Sprintf("%dk", cfg.BitrateKbps*4/3)
-	bufsize := fmt.Sprintf("%dk", cfg.BitrateKbps*2)
+	// 1s of VBV buffer (= bitrate). Was 2× before, but that introduced up to
+	// 2s of rate-control latency on libx264 — visibly broken for surveillance.
+	bufsize := bitrate
 	scale := fmt.Sprintf("scale=-2:%d,fps=%d", cfg.Height, cfg.FPS)
-	// 1 IDR every 3 seconds — the periodic keyframe encode is the dominant
-	// source of frame-to-frame latency variance (it takes ~5-10x longer than
-	// a P-frame), so spacing them out reduces the visible "tick" the user
-	// notices in the rendered video. New subscribers still get an instant
-	// IDR via the KeyframeTrack cache, so there's no startup penalty.
-	gop := fmt.Sprintf("%d", cfg.FPS*3)
+	// 1 IDR every 1 second — short GOP wins over latency-variance avoidance in
+	// presence of WS backpressure on the input side. At GOP=1s, the freeze caps
+	// at 1s instead of 3s — visible perceived stutter drops drastically.
+	gop := fmt.Sprintf("%d", cfg.FPS*1)
 
 	fpsStr := fmt.Sprintf("%d", cfg.FPS)
 	cmd := exec.Command("ffmpeg",
@@ -96,32 +106,44 @@ func New(cfg Config) (*Transcoder, error) {
 		"-loglevel", "warning",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
-		// Tell ffmpeg the input is a fixed-rate stream — this avoids it
-		// inferring PTS from wall-clock arrival times (which propagates
-		// network jitter from the Pi link directly into the encoder's PTS
-		// and breaks downstream frame pacing).
+		// Tell ffmpeg the input is a fixed-rate stream — avoids it inferring
+		// PTS from wall-clock arrival times (which propagates network jitter
+		// from the Pi link directly into the encoder's PTS).
 		"-r", fpsStr,
 		"-f", "hevc",
 		"-i", "pipe:0",
 		"-vf", scale,
-		// vsync cfr forces strict constant frame rate on output, dropping
-		// or duplicating as needed instead of inheriting input jitter.
+		// CFR forces strict constant frame rate on output, dropping or
+		// duplicating as needed instead of inheriting input jitter.
 		"-vsync", "cfr",
 		"-r", fpsStr,
-		"-c:v", "libvpx",
+		// libx264 ultrafast + zerolatency + baseline 3.1.
+		// repeat-headers=1 → SPS/PPS in every keyframe, so a peer that joins
+		// mid-stream gets a parseable bitstream as soon as the next IDR.
+		// scenecut=0 → no scene-cut-driven IDR insertion; IDR cadence is
+		// strictly driven by -g (keeps latency variance bounded).
+		"-c:v", "libx264",
+		"-profile:v", "baseline",
+		"-level", "3.1",
+		"-tune", "zerolatency",
+		"-preset", "ultrafast",
+		// Minimal-latency rate control :
+		//   - no nal-hrd=cbr (forces CBR with HRD compliance → adds bufsize latency)
+		//   - bufsize == bitrate so VBV holds at most 1 second of buffer (was 2s)
+		//   - scenecut=0 so IDR cadence is strictly -g (predictable latency variance)
+		//   - repeat-headers=1 so peers joining mid-stream get SPS/PPS instantly
+		"-x264-params", "repeat-headers=1:scenecut=0:rc-lookahead=0:sync-lookahead=0:sliced-threads=0",
 		"-b:v", bitrate,
 		"-maxrate", maxrate,
 		"-bufsize", bufsize,
-		"-deadline", "realtime",
-		"-cpu-used", "8",
-		"-error-resilient", "1",
-		"-auto-alt-ref", "0",
-		"-lag-in-frames", "0",
-		"-threads", "4",
+		// 2 threads per ffmpeg. With N concurrent transcoders running, N×4
+		// saturated an 8-vCPU VM (over-subscription → scheduler contention).
+		// libx264 ultrafast scales well to 2 threads without much overhead.
+		"-threads", "2",
 		"-g", gop,
 		"-keyint_min", gop,
 		"-an",
-		"-f", "ivf",
+		"-f", "h264", // raw H.264 Annex-B output (start codes + NAL units)
 		"pipe:1",
 	)
 
@@ -149,13 +171,14 @@ func New(cfg Config) (*Transcoder, error) {
 		label:    cfg.Label,
 		onPacket: cfg.OnPacket,
 		ssrc:     rand.Uint32(), // nolint:gosec
+		fps:      cfg.FPS,
 		doneCh:   make(chan struct{}),
 	}
 
 	go t.drainStderr(stderr)
 	go t.readLoop()
 
-	log.Printf("transcoder[%s]: started ffmpeg (HEVC->VP8) pid=%d", t.label, cmd.Process.Pid)
+	log.Printf("transcoder[%s]: started ffmpeg (HEVC->H.264 baseline 3.1) pid=%d", t.label, cmd.Process.Pid)
 	return t, nil
 }
 
@@ -211,86 +234,70 @@ func (t *Transcoder) drainStderr(r io.Reader) {
 	}
 }
 
-// readLoop parses ffmpeg's IVF output, extracts VP8 frames, payloads them
-// into RTP, and hands the packets off to the caller.
+// readLoop parses ffmpeg's H.264 Annex-B output and packetizes each Access
+// Unit as RTP via Pion's H264Payloader.
 //
-// IVF format:
-//   - file header: 32 bytes (signature "DKIF", VP80 fourcc, dimensions, timebase)
-//   - per-frame header: 4 bytes frame size (LE), 8 bytes PTS (LE)
-//   - then `size` bytes of raw VP8 frame data
+// Latency strategy : emit each slice as soon as it arrives, with any preceding
+// non-VCL NALs (SPS/PPS/SEI) attached. NO wall-clock pacing — libx264 with
+// `-vsync cfr -r FPS` already paces output at the encoder. Any extra delay
+// here is pure latency for no benefit.
 //
-// We use the IVF PTS (in timebase units) to set RTP timestamps so that the
-// frame timing the encoder intended is what the receiver sees — using wall
-// clock at read time leaks bursty I/O into the timestamps and triggers freezes
-// in the browser's jitter buffer.
+// libx264 ultrafast + zerolatency emits one slice per frame, so each VCL NAL
+// = one complete frame. The RTP timestamp is derived from a frame counter at
+// the 90 kHz WebRTC clock rate.
 func (t *Transcoder) readLoop() {
-	header := make([]byte, 32)
-	if _, err := io.ReadFull(t.stdout, header); err != nil {
-		log.Printf("transcoder[%s]: read IVF header: %v", t.label, err)
-		return
-	}
-	if string(header[:4]) != "DKIF" {
-		log.Printf("transcoder[%s]: unexpected IVF signature %q", t.label, header[:4])
-		return
-	}
-	// Timebase = numerator/denominator (seconds per PTS tick).
-	timebaseDen := binary.LittleEndian.Uint32(header[16:20])
-	timebaseNum := binary.LittleEndian.Uint32(header[20:24])
-	if timebaseDen == 0 {
-		timebaseDen = 1000
-	}
-	log.Printf("transcoder[%s]: IVF stream %dx%d, timebase=%d/%d",
-		t.label,
-		binary.LittleEndian.Uint16(header[12:14]),
-		binary.LittleEndian.Uint16(header[14:16]),
-		timebaseNum, timebaseDen)
+	scanner := bufio.NewScanner(t.stdout)
+	// Allow large NAL units (IDR slices at 1080p can exceed default 64KB).
+	scanner.Buffer(make([]byte, 1<<20), 8<<20)
+	scanner.Split(splitAnnexB)
 
-	// Pace output so each frame is emitted at its scheduled wall-clock time.
-	// ffmpeg produces frames in bursts (keyframes are heavier; encoder
-	// scheduling jitter) — without pacing, the browser jitter buffer sees
-	// irregular arrival and registers freezes. We only sleep when we're
-	// early; if ffmpeg falls behind we just send as fast as we can to catch
-	// up.
-	var firstWall time.Time
-	var firstPTS uint64
-	frameHeader := make([]byte, 12)
-	for {
-		if _, err := io.ReadFull(t.stdout, frameHeader); err != nil {
-			if !errors.Is(err, io.EOF) {
-				log.Printf("transcoder[%s]: read frame header: %v", t.label, err)
-			}
-			return
+	const idrType = 5
+	const nonIDRType = 1
+
+	// Non-VCL NALs (SPS=7, PPS=8, SEI=6, AUD=9) arriving BEFORE the next slice
+	// accumulate here, then get attached to that slice when we emit.
+	var nonVCL []byte
+	var frameCount uint64
+	tsInc := uint32(rtpClockRate / uint32(t.fps))
+
+	for scanner.Scan() {
+		nalu := scanner.Bytes()
+		if len(nalu) == 0 {
+			continue
 		}
-		size := binary.LittleEndian.Uint32(frameHeader[0:4])
-		if size == 0 || size > 8*1024*1024 {
-			log.Printf("transcoder[%s]: bogus frame size %d", t.label, size)
-			return
-		}
-		pts := binary.LittleEndian.Uint64(frameHeader[4:12])
-		frame := make([]byte, size)
-		if _, err := io.ReadFull(t.stdout, frame); err != nil {
-			log.Printf("transcoder[%s]: read frame body: %v", t.label, err)
-			return
+		nalType := nalu[0] & 0x1F
+		isVCL := nalType == idrType || nalType == nonIDRType
+
+		if !isVCL {
+			// Buffer non-VCL NAL to attach to the next slice.
+			nonVCL = append(nonVCL, 0x00, 0x00, 0x00, 0x01)
+			nonVCL = append(nonVCL, nalu...)
+			continue
 		}
 
-		if firstWall.IsZero() {
-			firstWall = time.Now()
-			firstPTS = pts
-		}
-		ptsSinceStart := pts - firstPTS
-		expected := firstWall.Add(time.Duration(ptsSinceStart) * time.Duration(timebaseNum) * time.Second / time.Duration(timebaseDen))
-		if d := time.Until(expected); d > 0 {
-			time.Sleep(d)
-		}
+		// VCL slice → emit immediately with any buffered non-VCL prefix.
+		au := make([]byte, 0, len(nonVCL)+len(nalu)+4)
+		au = append(au, nonVCL...)
+		au = append(au, 0x00, 0x00, 0x00, 0x01)
+		au = append(au, nalu...)
+		nonVCL = nonVCL[:0]
 
-		// Convert PTS in timebase units to a 90kHz RTP timestamp.
-		ts := uint32(pts * uint64(timebaseNum) * rtpClockRate / uint64(timebaseDen))
-		t.payloadFrame(frame, ts)
+		ts := uint32(frameCount) * tsInc
+		t.payloadFrame(au, ts)
+		frameCount++
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+		log.Printf("transcoder[%s]: read NALU: %v", t.label, err)
 	}
 }
 
-func (t *Transcoder) payloadFrame(frame []byte, ts uint32) {
-	chunks := t.payloader.Payload(rtpMTU, frame)
+func (t *Transcoder) payloadFrame(au []byte, ts uint32) {
+	// H264Payloader.Payload() takes an Annex-B-framed buffer and slices it
+	// into RTP-sized chunks (single-NAL when small enough, FU-A otherwise).
+	chunks := t.payloader.Payload(rtpMTU, au)
+	if len(chunks) == 0 {
+		return
+	}
 	var pkt rtp.Packet
 	pkt.Version = 2
 	pkt.PayloadType = rtpPayloadType
@@ -303,4 +310,61 @@ func (t *Transcoder) payloadFrame(frame []byte, ts uint32) {
 		t.seq++
 		t.onPacket(&pkt)
 	}
+}
+
+// splitAnnexB is a bufio.SplitFunc that yields one NAL unit per call (without
+// its leading start code). Supports both 3-byte (0x00 0x00 0x01) and 4-byte
+// (0x00 0x00 0x00 0x01) start codes — libx264 emits 4-byte but we accept both
+// for robustness.
+func splitAnnexB(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	// Skip leading start code, if present.
+	i := 0
+	if scLen := startCodeLen(data, 0); scLen > 0 {
+		i = scLen
+	} else if !atEOF {
+		// Not enough bytes to identify a start code yet — wait for more.
+		if len(data) < 4 {
+			return 0, nil, nil
+		}
+		// No start code at offset 0 — should not happen for well-formed
+		// Annex-B input. Scan forward looking for one to recover.
+		for j := 0; j+3 < len(data); j++ {
+			if startCodeLen(data, j) > 0 {
+				return j, nil, nil
+			}
+		}
+		// No start code anywhere; skip everything and wait for more.
+		return len(data), nil, nil
+	}
+
+	// From i, look for the next start code → end of this NAL.
+	for j := i; j+3 < len(data); j++ {
+		if scLen := startCodeLen(data, j); scLen > 0 {
+			// NAL is data[i:j]. Advance past the NAL (consume up to j),
+			// leaving the next start code for the next Scan() call.
+			return j, data[i:j], nil
+		}
+	}
+
+	if atEOF {
+		// Final NAL : everything from i to end.
+		if len(data) > i {
+			return len(data), data[i:], nil
+		}
+		return len(data), nil, nil
+	}
+
+	// Need more data to find the next start code.
+	return 0, nil, nil
+}
+
+// startCodeLen returns 3 or 4 if a start code starts at data[off], else 0.
+func startCodeLen(data []byte, off int) int {
+	if off+3 <= len(data) && data[off] == 0 && data[off+1] == 0 && data[off+2] == 1 {
+		return 3
+	}
+	if off+4 <= len(data) && data[off] == 0 && data[off+1] == 0 && data[off+2] == 0 && data[off+3] == 1 {
+		return 4
+	}
+	return 0
 }

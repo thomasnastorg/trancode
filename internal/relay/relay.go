@@ -119,7 +119,12 @@ func New(cfg Config) *Relay {
 	}
 	return &Relay{
 		cfg:     cfg,
-		rtpCh:   make(chan rtpMsg, 1024),
+		// 8192 ≈ 1 s of media for 6 cameras × main+sub streams at 25 fps × ~30
+		// packets/frame. Was 1024 (~120 ms) — too tight: a single WS write
+		// stall longer than that dropped millions of packets in one burst
+		// (cf. 2026-05-16 16:03 incident, 2 M dropped on idx=10 alone), and
+		// the resulting HEVC POC gaps caused black screens on subscribers.
+		rtpCh:   make(chan rtpMsg, 8192),
 		ctrlCh:  make(chan []byte, 64),
 		streams: make(map[streamKey]*activeStream),
 	}
