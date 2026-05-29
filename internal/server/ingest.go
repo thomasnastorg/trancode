@@ -11,11 +11,26 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/itproject-dev/trancode/internal/transcoder"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+)
+
+// WS liveness budget for the relay→server ingest connection. The 21/05
+// 23:01:26 incident proved a frozen/disconnected relay can leave the TCP
+// connection half-open for hours (default Linux TCP keepalive is 2 h).
+// Without a read deadline, ReadMessage blocks forever, the per-conn
+// streams map is never torn down, and clients keep reaching `connected`
+// but receive zero RTP. We send a ping every ingestPingInterval and
+// require any frame (pong included) within ingestPongWait — otherwise
+// the WS is closed and the relay reconnects via its existing backoff.
+const (
+	ingestPongWait     = 30 * time.Second
+	ingestPingInterval = 10 * time.Second
+	ingestWriteWait    = 5 * time.Second
 )
 
 // ingestPacketsRecv counts every binary frame handleIngestData receives
@@ -71,6 +86,14 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	// Initial deadline covers the hello exchange too: a peer that opens
+	// the WS without sending a hello within ingestPongWait is dropped.
+	conn.SetReadDeadline(time.Now().Add(ingestPongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(ingestPongWait))
+		return nil
+	})
+
 	msgType, msg, err := conn.ReadMessage()
 	if err != nil || msgType != websocket.TextMessage {
 		log.Printf("ingest: expected hello text message, got type=%d err=%v", msgType, err)
@@ -99,12 +122,34 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Ping ticker: drives liveness detection. WriteControl is the only
+	// gorilla/websocket call safe to invoke concurrently with the reader
+	// loop, so we use it exclusively here. A write failure surfaces on
+	// the next ReadMessage as a closed conn — no need to propagate.
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	go func() {
+		t := time.NewTicker(ingestPingInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-t.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(ingestWriteWait)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	for {
 		msgType, msg, err := conn.ReadMessage()
 		if err != nil {
-			log.Printf("ingest: read error: %v", err)
+			log.Printf("ingest: read error (site=%s): %v", hello.SiteID, err)
 			return
 		}
+		conn.SetReadDeadline(time.Now().Add(ingestPongWait))
 
 		if msgType == websocket.TextMessage {
 			s.handleIngestControl(msg, streams)

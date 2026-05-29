@@ -392,10 +392,28 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 		r.enqueueStartMessages(s)
 	}
 
+	// readPump drains the WS so gorilla's default PingHandler runs and
+	// auto-responds with a pong (via WriteControl, safe alongside our
+	// writes here). Without this loop, server pings are never decoded,
+	// the server hits its read deadline, and the link tears down every
+	// 30 s even when the relay is healthy. Also surfaces a server-side
+	// close so we don't spin writes into a dead socket.
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case err := <-readErr:
+			return fmt.Errorf("WS read: %w", err)
 		case ctrl := <-r.ctrlCh:
 			if err := conn.WriteMessage(websocket.TextMessage, ctrl); err != nil {
 				return fmt.Errorf("WS ctrl write: %w", err)
