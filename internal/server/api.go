@@ -39,11 +39,17 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "type must be 'camera' or 'intercom'", http.StatusBadRequest)
 		return
 	}
-	if err := s.store.Add(&cam); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
+	// Upsert by ID: the backend's syncTrancodeCameras re-POSTs every 5 min,
+	// and its self-heal also re-POSTs on a 404. A non-upsert Add would 409
+	// forever after any URL change (password rotation, IP change), leaving
+	// the relay retrying RTSP with stale credentials with no way to recover
+	// short of an explicit DELETE.
+	replaced := s.store.Upsert(&cam)
+	status := http.StatusCreated
+	if replaced {
+		status = http.StatusOK
 	}
-	writeJSON(w, http.StatusCreated, cam)
+	writeJSON(w, status, cam)
 }
 
 func (s *Server) handleGetCamera(w http.ResponseWriter, id string) {

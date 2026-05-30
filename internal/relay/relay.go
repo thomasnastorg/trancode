@@ -69,6 +69,7 @@ type streamKey struct {
 
 type activeStream struct {
 	key         streamKey
+	rtspURL     string
 	reader      *StreamReader
 	videoIdx    uint8
 	videoParams *CodecParams
@@ -210,9 +211,19 @@ func (r *Relay) reconcile() {
 		}
 	}
 	var toRemove []streamKey
-	for k := range r.streams {
-		if _, want := desired[k]; !want {
+	for k, as := range r.streams {
+		url, want := desired[k]
+		if !want {
 			toRemove = append(toRemove, k)
+			continue
+		}
+		// URL changed (typical: password rotation, IP change). The current
+		// reader still has the old credentials and will keep failing RTSP
+		// forever. Tear it down and re-add with the new URL.
+		if url != as.rtspURL {
+			log.Printf("relay: %s/%s URL changed, restarting stream", k.cameraID, k.stream)
+			toRemove = append(toRemove, k)
+			toAdd = append(toAdd, addReq{k, url})
 		}
 	}
 	r.mu.Unlock()
@@ -258,7 +269,7 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 	}
 
 	as := &activeStream{
-		key: k, reader: sr,
+		key: k, rtspURL: rtspURL, reader: sr,
 		videoIdx: videoIdx, videoParams: vCP,
 		audioIdx: audioIdx, audioParams: aCP,
 	}

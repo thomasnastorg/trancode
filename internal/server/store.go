@@ -112,6 +112,20 @@ func (s *Store) Add(cam *proto.Camera) error {
 	return nil
 }
 
+// Upsert inserts or replaces the camera by ID. Returns true if an existing
+// entry was replaced. Used by POST /api/cameras so a backend resync can fix
+// stale URLs (e.g. password rotation, IP change) without an explicit DELETE.
+// Without this, a non-upsert POST would return 409 forever and the relay
+// would keep retrying RTSP with the original (broken) credentials.
+func (s *Store) Upsert(cam *proto.Camera) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, existed := s.cameras[cam.ID]
+	s.cameras[cam.ID] = cam
+	s.flushLocked()
+	return existed
+}
+
 func (s *Store) Get(id string) (*proto.Camera, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
