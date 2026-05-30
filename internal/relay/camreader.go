@@ -1,15 +1,29 @@
 package relay
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	gortsplib "github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
+)
+
+// Watchdog tuning. The 27/05 08:14:45 incident (cam Foucherolles) had an RTSP
+// session die silently — gortsplib didn't surface an error, the WS stayed up,
+// no packet was ever dropped, but the camera stopped emitting. The reader sat
+// zombi in r.streams for 3 days. These constants bound that blind spot to
+// watchdogStaleAfter, after which we force a tear-down and rely on the
+// reconcile loop to re-add the stream with a fresh RTSP session.
+const (
+	watchdogTick       = 5 * time.Second
+	watchdogStaleAfter = 20 * time.Second
 )
 
 type rtpMsg struct {
@@ -27,26 +41,55 @@ type CodecParams struct {
 }
 
 type StreamReader struct {
-	cameraID  string
-	stream    string
-	rtspURL   string
-	videoIdx  uint8
-	audioIdx  uint8
-	hasAudio  bool
-	outCh     chan<- rtpMsg
-	drops     atomic.Int64
-	client    *gortsplib.Client
+	cameraID string
+	stream   string
+	rtspURL  string
+	videoIdx uint8
+	audioIdx uint8
+	hasAudio bool
+	outCh    chan<- rtpMsg
+	drops    atomic.Int64
+	received atomic.Int64
+	client   *gortsplib.Client
+
+	// onDead is invoked at most once when the reader is judged dead (either
+	// because gortsplib's Wait() returned, or the watchdog observed no packets
+	// for watchdogStaleAfter). Set by Relay via SetOnDead before Start.
+	onDead     func()
+	deadOnce   sync.Once
+	cancelCtx  context.CancelFunc
+	healthDone chan struct{}
 }
 
 func NewStreamReader(cameraID, stream, rtspURL string, videoIdx, audioIdx uint8, outCh chan<- rtpMsg) *StreamReader {
 	return &StreamReader{
-		cameraID: cameraID,
-		stream:   stream,
-		rtspURL:  rtspURL,
-		videoIdx: videoIdx,
-		audioIdx: audioIdx,
-		outCh:    outCh,
+		cameraID:   cameraID,
+		stream:     stream,
+		rtspURL:    rtspURL,
+		videoIdx:   videoIdx,
+		audioIdx:   audioIdx,
+		outCh:      outCh,
+		healthDone: make(chan struct{}),
 	}
+}
+
+// SetOnDead registers the callback fired when the reader is judged dead.
+// Must be called before Start. The callback runs in a background goroutine
+// and must not block; the Relay's handleReaderDead drains it to a channel.
+func (sr *StreamReader) SetOnDead(cb func()) {
+	sr.onDead = cb
+}
+
+// fireDead is the single entry point that the Wait()-monitor and watchdog
+// goroutines both funnel through. sync.Once ensures onDead runs at most once
+// regardless of which signal wins the race.
+func (sr *StreamReader) fireDead(reason string) {
+	sr.deadOnce.Do(func() {
+		log.Printf("relay: stream %s/%s judged dead: %s", sr.cameraID, sr.stream, reason)
+		if sr.onDead != nil {
+			go sr.onDead()
+		}
+	})
 }
 
 // Start sets up the RTSP session and subscribes to the first video track.
@@ -109,6 +152,15 @@ func (sr *StreamReader) Start() (*CodecParams, *CodecParams, error) {
 		return nil, nil, fmt.Errorf("RTSP play: %w", err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	sr.cancelCtx = cancel
+
+	// Health-monitoring goroutines. Wait() returns when gortsplib detects
+	// session loss (TCP RST, RTSP error, …). The watchdog covers the silent
+	// case where the TCP stays open but the camera stops emitting.
+	go sr.waitMonitor(ctx)
+	go sr.watchdog(ctx, watchdogTick, watchdogStaleAfter)
+
 	if audioCP != nil {
 		log.Printf("RTSP started: %s/%s video idx=%d (%s) + audio idx=%d (%s %dHz)",
 			sr.cameraID, sr.stream, sr.videoIdx, videoCP.Codec, sr.audioIdx, audioCP.Codec, audioCP.SampleRate)
@@ -119,8 +171,49 @@ func (sr *StreamReader) Start() (*CodecParams, *CodecParams, error) {
 	return videoCP, audioCP, nil
 }
 
+func (sr *StreamReader) waitMonitor(ctx context.Context) {
+	defer func() {
+		select {
+		case <-sr.healthDone:
+		default:
+			close(sr.healthDone)
+		}
+	}()
+	err := sr.client.Wait()
+	if ctx.Err() != nil {
+		// Stop() initiated the close; not a death.
+		return
+	}
+	sr.fireDead(fmt.Sprintf("gortsplib Wait returned: %v", err))
+}
+
+func (sr *StreamReader) watchdog(ctx context.Context, tick, stale time.Duration) {
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	lastSeen := time.Now()
+	lastCount := sr.received.Load()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			cur := sr.received.Load()
+			if cur != lastCount {
+				lastCount = cur
+				lastSeen = now
+				continue
+			}
+			if now.Sub(lastSeen) >= stale {
+				sr.fireDead(fmt.Sprintf("no RTP packets for %s", now.Sub(lastSeen).Round(time.Millisecond)))
+				return
+			}
+		}
+	}
+}
+
 func (sr *StreamReader) forward(idx uint8) func(*rtp.Packet) {
 	return func(pkt *rtp.Packet) {
+		sr.received.Add(1)
 		buf, err := pkt.Marshal()
 		if err != nil {
 			return
@@ -143,6 +236,9 @@ func (sr *StreamReader) Wait() error {
 }
 
 func (sr *StreamReader) Stop() {
+	if sr.cancelCtx != nil {
+		sr.cancelCtx()
+	}
 	if sr.client != nil {
 		sr.client.Close()
 	}
