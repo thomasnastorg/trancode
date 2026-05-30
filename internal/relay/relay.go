@@ -243,6 +243,10 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 	r.mu.Unlock()
 
 	sr := NewStreamReader(k.cameraID, k.stream, rtspURL, videoIdx, audioIdx, r.rtpCh)
+	// Wire the death callback BEFORE Start: the watchdog and Wait()-monitor
+	// goroutines are spawned inside Start, so onDead must already be in place
+	// to avoid a missed first signal if the session dies immediately.
+	sr.SetOnDead(func() { r.handleReaderDead(k) })
 	vCP, aCP, err := sr.Start()
 	if err != nil {
 		log.Printf("relay: failed to start %s/%s: %v", k.cameraID, k.stream, err)
@@ -267,6 +271,24 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 	// the snapshot loop in connectAndStream re-announces everything from
 	// r.streams anyway, so a dropped ctrlCh message isn't fatal.
 	r.enqueueStartMessages(as)
+}
+
+// handleReaderDead is invoked by a StreamReader's watchdog or Wait()-monitor
+// goroutine when it detects the RTSP session is dead. Removing from r.streams
+// lets the next reconcile (≤ ReconcileInterval later) re-add the stream with
+// a fresh RTSP session. This is the recovery path that was missing before:
+// pre-watchdog, a silent RTSP death left a zombi entry in r.streams that
+// nothing ever cleared (cf. cam Foucherolles incident, 2026-05-27 → 2026-05-30).
+func (r *Relay) handleReaderDead(k streamKey) {
+	r.mu.Lock()
+	_, present := r.streams[k]
+	r.mu.Unlock()
+	if !present {
+		// Already removed by reconcile (URL change, cam deleted) — nothing to do.
+		return
+	}
+	log.Printf("relay: tearing down dead reader %s/%s — reconcile will re-add", k.cameraID, k.stream)
+	r.removeStream(k)
 }
 
 func (r *Relay) removeStream(k streamKey) {
