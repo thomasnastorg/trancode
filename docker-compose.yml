@@ -10,6 +10,14 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    # The backend shares this 8-vCPU VM: cap the transcoders so a camera
+    # storm (N × ffmpeg) can't starve it. Pre-tuning, transcoding alone hit
+    # 354 % CPU — 6 vCPUs leave the backend 2 dedicated cores worst-case.
+    deploy:
+      resources:
+        limits:
+          cpus: "6"
+          memory: 4g
     ports:
       - "8443:8443"
       - "60000:60000/udp"
@@ -27,17 +35,28 @@ services:
     # Archivage des bitstreams: désactivé par défaut. Pour réactiver,
     # ajouter "--output-dir /output" à la commande ci-dessous et garder
     # le volume ./output:/output mounté.
+    # AUTH_TOKEN n'a volontairement AUCUNE valeur par défaut : compose
+    # refuse de démarrer si le .env ne le définit pas (le serveur refuse de
+    # toute façon un token vide ou "changeme").
     command: >
       --addr :8443
-      --token ${AUTH_TOKEN:-changeme}
+      --token ${AUTH_TOKEN:?AUTH_TOKEN must be set in .env}
       --tls-cert /certs/cert.pem
       --tls-key /certs/key.pem
       --webrtc-public-ips ${WEBRTC_PUBLIC_IPS:-192.168.10.33}
       --webrtc-udp-port 60000
-      --transcode-height ${TRANSCODE_HEIGHT:-1080}
-      --transcode-bitrate-kbps ${TRANSCODE_BITRATE:-5000}
-      --transcode-fps ${TRANSCODE_FPS:-20}
+      --transcode-height ${TRANSCODE_HEIGHT:-720}
+      --transcode-bitrate-kbps ${TRANSCODE_BITRATE:-2500}
+      --transcode-fps ${TRANSCODE_FPS:-15}
       --store-path /data/cameras.json
       --log-dir /logs
       --log-retention-days 7
+    healthcheck:
+      # busybox wget (ssl_client included in the alpine base image); the cert
+      # is self-signed, hence --no-check-certificate.
+      test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://localhost:8443/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped

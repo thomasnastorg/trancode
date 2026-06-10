@@ -7,3 +7,9 @@ logs/
 .git/
 *.log
 .DS_Store
+
+# Never ship the TLS private key or local notes into the build context —
+# COPY . . in the build stage would land them in the builder layer cache.
+certs/
+CLAUDE.md*
+*.docx

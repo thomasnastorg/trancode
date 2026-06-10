@@ -49,13 +49,20 @@
 
   <script>
     const SERVER = location.origin;
-    const TOKEN = 'secret';
+    // Never hard-code the token here: this page is served as-is, anyone who
+    // can load it can read it. Asked once, kept in localStorage.
+    let TOKEN = localStorage.getItem('trancode_token');
+    if (!TOKEN) {
+      TOKEN = prompt('Token API trancode ?') || '';
+      if (TOKEN) localStorage.setItem('trancode_token', TOKEN);
+    }
+    const AUTH_HEADERS = { 'Authorization': `Bearer ${TOKEN}` };
 
     const grid = document.getElementById('grid');
     const serverStatus = document.getElementById('server-status');
 
     async function fetchCameras() {
-      const res = await fetch(`${SERVER}/api/cameras?token=${TOKEN}`);
+      const res = await fetch(`${SERVER}/api/cameras`, { headers: AUTH_HEADERS });
       if (!res.ok) throw new Error(`API ${res.status}`);
       return res.json();
     }
@@ -99,10 +106,10 @@
         await this.iceGatheringDone();
 
         const res = await fetch(
-          `${SERVER}/api/webrtc/${this.cameraId}/${this.stream}?token=${TOKEN}`,
+          `${SERVER}/api/webrtc/${this.cameraId}/${this.stream}`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
             body: JSON.stringify({ sdp: this.pc.localDescription.sdp }),
           }
         );
@@ -208,8 +215,9 @@
 
       delBtn.addEventListener('click', async () => {
         if (!confirm(`Supprimer la caméra "${cam.name}" (${cam.id}) ?`)) return;
-        const res = await fetch(`${SERVER}/api/cameras/${encodeURIComponent(cam.id)}?token=${TOKEN}`, {
+        const res = await fetch(`${SERVER}/api/cameras/${encodeURIComponent(cam.id)}`, {
           method: 'DELETE',
+          headers: AUTH_HEADERS,
         });
         if (!res.ok && res.status !== 404) {
           alert(`Suppression échouée (HTTP ${res.status})`);

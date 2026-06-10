@@ -1,0 +1,54 @@
+# CI minimale : tout MR vers main passe par vet + tests (-race) + build des
+# deux images. govulncheck est non bloquant (réseau requis pour la DB de
+# vulnérabilités) mais visible dans les jobs.
+stages:
+  - check
+  - build
+
+variables:
+  GOFLAGS: "-buildvcs=false"
+
+.go-base:
+  image: golang:1.26-alpine
+  before_script:
+    - apk add --no-cache git gcc musl-dev
+  cache:
+    key: go-mod
+    paths:
+      - .go-mod-cache/
+  variables:
+    GOMODCACHE: "$CI_PROJECT_DIR/.go-mod-cache"
+
+vet:
+  extends: .go-base
+  stage: check
+  script:
+    - go vet ./...
+    - test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+test:
+  extends: .go-base
+  stage: check
+  script:
+    # -race exige cgo, d'où gcc/musl-dev dans before_script.
+    - CGO_ENABLED=1 go test -race ./...
+
+govulncheck:
+  extends: .go-base
+  stage: check
+  allow_failure: true
+  script:
+    - go install golang.org/x/vuln/cmd/govulncheck@latest
+    - govulncheck ./...
+
+build-images:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  script:
+    - docker build -f Dockerfile.server -t trancode-server:ci .
+    - docker build -f Dockerfile.relay -t trancode-relay:ci .
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'

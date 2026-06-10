@@ -42,7 +42,7 @@ const (
 // before reaching any track). Sampled log lines fire every 500 packets so
 // we can spot "indexes never registered" without log spam.
 var (
-	ingestPacketsRecv             atomic.Uint64
+	ingestPacketsRecv              atomic.Uint64
 	ingestPacketsDroppedUnknownIdx atomic.Uint64
 )
 

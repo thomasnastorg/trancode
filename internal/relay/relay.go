@@ -131,7 +131,7 @@ func New(cfg Config) *Relay {
 		cfg.ReconcileInterval = 10 * time.Second
 	}
 	return &Relay{
-		cfg:     cfg,
+		cfg: cfg,
 		// 8192 ≈ 1 s of media for 6 cameras × main+sub streams at 25 fps × ~30
 		// packets/frame. Was 1024 (~120 ms) — too tight: a single WS write
 		// stall longer than that dropped millions of packets in one burst

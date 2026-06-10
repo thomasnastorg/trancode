@@ -1,5 +1,9 @@
-# Local-only notes (contain credentials and lab IPs)
-CLAUDE.md
+# Local-only notes (contain credentials and lab IPs) — the glob also covers
+# backup copies (CLAUDE.md.bak etc.) that a bare "CLAUDE.md" pattern missed
+CLAUDE.md*
+
+# Generated audit/report documents
+*.docx
 
 # Generated recording output
 output/
