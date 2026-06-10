@@ -55,21 +55,20 @@ type StreamReader struct {
 	// onDead is invoked at most once when the reader is judged dead (either
 	// because gortsplib's Wait() returned, or the watchdog observed no packets
 	// for watchdogStaleAfter). Set by Relay via SetOnDead before Start.
-	onDead     func()
-	deadOnce   sync.Once
-	cancelCtx  context.CancelFunc
-	healthDone chan struct{}
+	onDead    func()
+	deadOnce  sync.Once
+	dead      atomic.Bool
+	cancelCtx context.CancelFunc
 }
 
 func NewStreamReader(cameraID, stream, rtspURL string, videoIdx, audioIdx uint8, outCh chan<- rtpMsg) *StreamReader {
 	return &StreamReader{
-		cameraID:   cameraID,
-		stream:     stream,
-		rtspURL:    rtspURL,
-		videoIdx:   videoIdx,
-		audioIdx:   audioIdx,
-		outCh:      outCh,
-		healthDone: make(chan struct{}),
+		cameraID: cameraID,
+		stream:   stream,
+		rtspURL:  rtspURL,
+		videoIdx: videoIdx,
+		audioIdx: audioIdx,
+		outCh:    outCh,
 	}
 }
 
@@ -82,15 +81,23 @@ func (sr *StreamReader) SetOnDead(cb func()) {
 
 // fireDead is the single entry point that the Wait()-monitor and watchdog
 // goroutines both funnel through. sync.Once ensures onDead runs at most once
-// regardless of which signal wins the race.
+// regardless of which signal wins the race. The dead flag is set BEFORE
+// onDead so a caller that races with insertion into Relay.streams (death
+// between Start() returning and the map insert) can detect the missed signal
+// via Dead() — without it the consumed Once leaves a permanent zombie.
 func (sr *StreamReader) fireDead(reason string) {
 	sr.deadOnce.Do(func() {
+		sr.dead.Store(true)
 		log.Printf("relay: stream %s/%s judged dead: %s", sr.cameraID, sr.stream, reason)
 		if sr.onDead != nil {
 			go sr.onDead()
 		}
 	})
 }
+
+// Dead reports whether fireDead has run. Used by Relay.addStream to close the
+// dead-before-insert window.
+func (sr *StreamReader) Dead() bool { return sr.dead.Load() }
 
 // Start sets up the RTSP session and subscribes to the first video track.
 // It also subscribes to the first audio track when one is present (currently
@@ -172,13 +179,6 @@ func (sr *StreamReader) Start() (*CodecParams, *CodecParams, error) {
 }
 
 func (sr *StreamReader) waitMonitor(ctx context.Context) {
-	defer func() {
-		select {
-		case <-sr.healthDone:
-		default:
-			close(sr.healthDone)
-		}
-	}()
 	err := sr.client.Wait()
 	if ctx.Err() != nil {
 		// Stop() initiated the close; not a death.

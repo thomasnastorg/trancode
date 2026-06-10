@@ -81,7 +81,7 @@ type activeStream struct {
 // recycles them when streams are torn down so the relay can keep running
 // across many camera adds/removes without ever exceeding the 256 limit.
 type indexAllocator struct {
-	next uint8
+	next int // int, not uint8: 256 means "all 0..255 handed out"
 	free []uint8
 }
 
@@ -91,10 +91,10 @@ func (a *indexAllocator) take() (uint8, bool) {
 		a.free = a.free[:n-1]
 		return i, true
 	}
-	if a.next == 255 {
+	if a.next > 255 {
 		return 0, false
 	}
-	i := a.next
+	i := uint8(a.next)
 	a.next++
 	return i, true
 }
@@ -103,15 +103,27 @@ func (a *indexAllocator) release(i uint8) {
 	a.free = append(a.free, i)
 }
 
+// indexReleaseDelay is how long removeStream waits before recycling a torn
+// down stream's indices. rtpCh buffers ~1 s of media: releasing (and worse,
+// re-taking) an index while old packets are still queued lets bitstream from
+// the previous RTSP session reach the server tagged with an index now owned
+// by a NEW stream — corrupt video / black screen. 5 s safely outlasts any
+// realistic channel drain. var (not const) so tests can shorten the wait.
+var indexReleaseDelay = 5 * time.Second
+
 type Relay struct {
-	cfg     Config
-	tlsCfg  *tls.Config
-	rtpCh   chan rtpMsg
-	ctrlCh  chan []byte // pre-marshaled JSON messages to push on the live WS
+	cfg    Config
+	tlsCfg *tls.Config
+	rtpCh  chan rtpMsg
+	ctrlCh chan []byte // pre-marshaled JSON messages to push on the live WS
 
 	mu      sync.Mutex
 	streams map[streamKey]*activeStream
 	indices indexAllocator
+	// adding guards against the same key being started twice while a slow
+	// RTSP connect is in flight (addStream runs in its own goroutine so one
+	// unreachable camera can't stall the whole reconcile pass).
+	adding map[streamKey]bool
 }
 
 func New(cfg Config) *Relay {
@@ -128,6 +140,7 @@ func New(cfg Config) *Relay {
 		rtpCh:   make(chan rtpMsg, 8192),
 		ctrlCh:  make(chan []byte, 64),
 		streams: make(map[streamKey]*activeStream),
+		adding:  make(map[streamKey]bool),
 	}
 }
 
@@ -152,9 +165,17 @@ func (r *Relay) Run(ctx context.Context) error {
 
 	attempt := 0
 	for {
+		sessionStart := time.Now()
 		err := r.connectAndStream(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// A session that held for a while proves the link works: reset the
+		// backoff so the next micro-cut reconnects in ~2 s. Without this,
+		// attempt only ever grows over the process lifetime and every
+		// reconnect eventually waits the full 30 s cap.
+		if time.Since(sessionStart) > time.Minute {
+			attempt = 0
 		}
 		attempt++
 		delay := time.Duration(math.Min(float64(time.Second)*math.Pow(2, float64(attempt)), float64(30*time.Second)))
@@ -206,8 +227,9 @@ func (r *Relay) reconcile() {
 	}
 	var toAdd []addReq
 	for k, url := range desired {
-		if _, exists := r.streams[k]; !exists {
+		if _, exists := r.streams[k]; !exists && !r.adding[k] {
 			toAdd = append(toAdd, addReq{k, url})
+			r.adding[k] = true
 		}
 	}
 	var toRemove []streamKey
@@ -220,10 +242,11 @@ func (r *Relay) reconcile() {
 		// URL changed (typical: password rotation, IP change). The current
 		// reader still has the old credentials and will keep failing RTSP
 		// forever. Tear it down and re-add with the new URL.
-		if url != as.rtspURL {
+		if url != as.rtspURL && !r.adding[k] {
 			log.Printf("relay: %s/%s URL changed, restarting stream", k.cameraID, k.stream)
 			toRemove = append(toRemove, k)
 			toAdd = append(toAdd, addReq{k, url})
+			r.adding[k] = true
 		}
 	}
 	r.mu.Unlock()
@@ -231,8 +254,19 @@ func (r *Relay) reconcile() {
 	for _, k := range toRemove {
 		r.removeStream(k)
 	}
+	// Each add runs in its own goroutine: addStream blocks on the full RTSP
+	// connect/DESCRIBE/SETUP/PLAY handshake (~10 s timeout per unreachable
+	// camera), and a serial loop let one dead camera delay every other
+	// stream's (re)creation past the reconcile interval.
 	for _, a := range toAdd {
-		r.addStream(a.key, a.url)
+		go func(k streamKey, url string) {
+			defer func() {
+				r.mu.Lock()
+				delete(r.adding, k)
+				r.mu.Unlock()
+			}()
+			r.addStream(k, url)
+		}(a.key, a.url)
 	}
 }
 
@@ -256,8 +290,10 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 	sr := NewStreamReader(k.cameraID, k.stream, rtspURL, videoIdx, audioIdx, r.rtpCh)
 	// Wire the death callback BEFORE Start: the watchdog and Wait()-monitor
 	// goroutines are spawned inside Start, so onDead must already be in place
-	// to avoid a missed first signal if the session dies immediately.
-	sr.SetOnDead(func() { r.handleReaderDead(k) })
+	// to avoid a missed first signal if the session dies immediately. The
+	// callback carries the reader's identity so a death signal can never tear
+	// down a NEWER reader that replaced this one in the meantime.
+	sr.SetOnDead(func() { r.handleReaderDead(k, sr) })
 	vCP, aCP, err := sr.Start()
 	if err != nil {
 		log.Printf("relay: failed to start %s/%s: %v", k.cameraID, k.stream, err)
@@ -277,6 +313,16 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 	r.streams[k] = as
 	r.mu.Unlock()
 
+	// Close the dead-before-insert window: if the session died between
+	// Start() returning and the map insert above, fireDead already ran (Once
+	// consumed) and its handleReaderDead found nothing to remove — without
+	// this check the entry would sit as a permanent zombie that no signal
+	// ever clears (the exact Foucherolles failure mode, recreated).
+	if sr.Dead() {
+		r.removeStreamIf(k, sr)
+		return
+	}
+
 	// Push stream_start messages onto the active WS via ctrlCh. If the WS
 	// is currently disconnected, they queue up to ~64 deep; on reconnect
 	// the snapshot loop in connectAndStream re-announces everything from
@@ -290,18 +336,14 @@ func (r *Relay) addStream(k streamKey, rtspURL string) {
 // a fresh RTSP session. This is the recovery path that was missing before:
 // pre-watchdog, a silent RTSP death left a zombi entry in r.streams that
 // nothing ever cleared (cf. cam Foucherolles incident, 2026-05-27 → 2026-05-30).
-func (r *Relay) handleReaderDead(k streamKey) {
-	r.mu.Lock()
-	_, present := r.streams[k]
-	r.mu.Unlock()
-	if !present {
-		// Already removed by reconcile (URL change, cam deleted) — nothing to do.
-		return
-	}
+func (r *Relay) handleReaderDead(k streamKey, sr *StreamReader) {
 	log.Printf("relay: tearing down dead reader %s/%s — reconcile will re-add", k.cameraID, k.stream)
-	r.removeStream(k)
+	r.removeStreamIf(k, sr)
 }
 
+// removeStream tears down whatever reader currently owns k. Reconcile-driven
+// (camera deleted, URL changed): the caller has decided the key itself must
+// go, regardless of which reader instance holds it.
 func (r *Relay) removeStream(k streamKey) {
 	r.mu.Lock()
 	as, ok := r.streams[k]
@@ -309,12 +351,42 @@ func (r *Relay) removeStream(k streamKey) {
 		r.mu.Unlock()
 		return
 	}
-	delete(r.streams, k)
-	r.indices.release(as.videoIdx)
-	if as.audioParams != nil {
-		r.indices.release(as.audioIdx)
+	r.finishRemoveLocked(k, as)
+}
+
+// removeStreamIf tears down k only if it is still owned by reader sr.
+// Death-signal driven: between the signal and the lock, a reconcile may have
+// already replaced the entry with a fresh healthy reader — removing blindly
+// would kill it for nothing (spurious stream_stop + video cut). Always stops
+// sr itself so a dead-before-insert reader's gortsplib client is released.
+func (r *Relay) removeStreamIf(k streamKey, sr *StreamReader) {
+	r.mu.Lock()
+	as, ok := r.streams[k]
+	if !ok || as.reader != sr {
+		r.mu.Unlock()
+		sr.Stop()
+		return
 	}
+	r.finishRemoveLocked(k, as)
+}
+
+// finishRemoveLocked completes a removal. Caller holds r.mu; released here.
+// Indices are NOT recycled immediately: rtpCh can still hold ~1 s of packets
+// from the torn-down session, and recycling the index right away (URL-change
+// does remove+add back-to-back) would tag those stale HEVC packets with an
+// index the server now maps to a brand-new stream — corrupt bitstream on the
+// subscriber side. The delayed release lets the channel drain first; the
+// server drops the in-flight packets as unknown-index in the meantime.
+func (r *Relay) finishRemoveLocked(k streamKey, as *activeStream) {
+	delete(r.streams, k)
 	r.mu.Unlock()
+
+	time.AfterFunc(indexReleaseDelay, func() {
+		r.mu.Lock()
+		r.indices.release(as.videoIdx)
+		r.indices.release(as.audioIdx)
+		r.mu.Unlock()
+	})
 
 	as.reader.Stop()
 	log.Printf("relay: stopped %s/%s", k.cameraID, k.stream)
@@ -380,6 +452,18 @@ func (r *Relay) enqueue(msg interface{}) {
 	}
 }
 
+// WS liveness budget, relay side. Mirrors the server's ingest watchdog: the
+// Pi → server path is exactly the kind of link that dies half-open (Wi-Fi
+// drop, NAT timeout, server power loss — no RST ever arrives). Without
+// deadlines, WriteMessage blocks until the kernel's TCP retransmission
+// timeout (~15 min) with the select stuck inside it — ctx.Done() unobserved,
+// SIGTERM hangs, and the whole site is black far beyond the backoff window.
+const (
+	relayPongWait     = 30 * time.Second
+	relayPingInterval = 10 * time.Second
+	relayWriteWait    = 10 * time.Second
+)
+
 func (r *Relay) connectAndStream(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		TLSClientConfig: r.tlsCfg.Clone(),
@@ -396,6 +480,13 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 	}
 	defer conn.Close()
 
+	conn.SetReadDeadline(time.Now().Add(relayPongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(relayPongWait))
+		return nil
+	})
+
+	conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
 	hello, _ := json.Marshal(proto.HelloMsg{Type: "hello", SiteID: r.cfg.SiteID})
 	if err := conn.WriteMessage(websocket.TextMessage, hello); err != nil {
 		return fmt.Errorf("send hello: %w", err)
@@ -438,8 +529,16 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 				readErr <- err
 				return
 			}
+			conn.SetReadDeadline(time.Now().Add(relayPongWait))
 		}
 	}()
+
+	// Our own pings drive the read deadline: the pong handler above extends
+	// it on each reply, so a half-open link is detected within relayPongWait
+	// instead of the kernel's TCP retransmission timeout. WriteControl is
+	// safe alongside the data writes below (gorilla's documented exception).
+	pingTicker := time.NewTicker(relayPingInterval)
+	defer pingTicker.Stop()
 
 	for {
 		select {
@@ -447,7 +546,12 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 			return ctx.Err()
 		case err := <-readErr:
 			return fmt.Errorf("WS read: %w", err)
+		case <-pingTicker.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(relayWriteWait)); err != nil {
+				return fmt.Errorf("WS ping: %w", err)
+			}
 		case ctrl := <-r.ctrlCh:
+			conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
 			if err := conn.WriteMessage(websocket.TextMessage, ctrl); err != nil {
 				return fmt.Errorf("WS ctrl write: %w", err)
 			}
@@ -458,6 +562,7 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 			buf := make([]byte, 1+len(msg.data))
 			buf[0] = msg.index
 			copy(buf[1:], msg.data)
+			conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
 			if err := conn.WriteMessage(websocket.BinaryMessage, buf); err != nil {
 				return fmt.Errorf("WS write: %w", err)
 			}
