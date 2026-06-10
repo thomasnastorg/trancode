@@ -58,12 +58,23 @@ type Transcoder struct {
 
 	writeMu sync.Mutex
 	closed  bool
-	doneCh  chan struct{}
+
+	// readDone is closed by readLoop when ffmpeg's stdout reaches EOF (clean
+	// stop or spontaneous death). The reaper goroutine then calls cmd.Wait()
+	// — never before, per the os/exec contract on StdoutPipe — and closes
+	// doneCh. doneCh therefore fires for BOTH Close() and an ffmpeg crash,
+	// and the process is always reaped (no zombie).
+	readDone chan struct{}
+	doneCh   chan struct{}
 }
 
 // Config configures the transcoder.
 type Config struct {
-	Label    string
+	Label string
+	// OnPacket receives each output RTP packet. The same *rtp.Packet is
+	// reused across calls (SequenceNumber/Payload/Marker mutate between
+	// invocations): the callback must marshal or deep-copy synchronously and
+	// never retain the pointer.
 	OnPacket func(pkt *rtp.Packet)
 	// Height is the output height in pixels. Width is auto-derived to keep
 	// the source aspect ratio. Default 540.
@@ -172,11 +183,13 @@ func New(cfg Config) (*Transcoder, error) {
 		onPacket: cfg.OnPacket,
 		ssrc:     rand.Uint32(), // nolint:gosec
 		fps:      cfg.FPS,
+		readDone: make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
 
 	go t.drainStderr(stderr)
 	go t.readLoop()
+	go t.reap()
 
 	log.Printf("transcoder[%s]: started ffmpeg (HEVC->H.264 baseline 3.1) pid=%d", t.label, cmd.Process.Pid)
 	return t, nil
@@ -196,7 +209,8 @@ func (t *Transcoder) WriteAnnexB(data []byte) error {
 	return err
 }
 
-// Close terminates the ffmpeg subprocess.
+// Close terminates the ffmpeg subprocess. Idempotent, and safe to call after
+// a spontaneous ffmpeg death (the reaper has already collected the process).
 func (t *Transcoder) Close() {
 	t.writeMu.Lock()
 	if t.closed {
@@ -206,20 +220,41 @@ func (t *Transcoder) Close() {
 	t.closed = true
 	t.writeMu.Unlock()
 
+	// Closing stdin asks ffmpeg to flush and exit; the reaper then closes
+	// doneCh. If ffmpeg ignores the EOF (stuck decode), kill it.
 	_ = t.stdin.Close()
-	done := make(chan struct{})
-	go func() { t.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-t.doneCh:
 	case <-time.After(2 * time.Second):
 		_ = t.cmd.Process.Kill()
-		<-done
+		<-t.doneCh
 	}
-	close(t.doneCh)
 	log.Printf("transcoder[%s]: stopped", t.label)
 }
 
+// Done is closed once the ffmpeg process has exited and been reaped — whether
+// via Close() or a spontaneous death (crash, OOM-kill, corrupt input). Callers
+// owning a Transcoder should watch this to detect a dead pipeline.
 func (t *Transcoder) Done() <-chan struct{} { return t.doneCh }
+
+// reap waits for readLoop to drain stdout (os/exec forbids Wait before all
+// pipe reads are done), collects the process, and signals doneCh. This is the
+// ONLY place cmd.Wait runs, so a spontaneously-dying ffmpeg never lingers as
+// a zombie waiting for someone to call Close.
+func (t *Transcoder) reap() {
+	<-t.readDone
+	err := t.cmd.Wait()
+
+	t.writeMu.Lock()
+	wasClosed := t.closed
+	t.closed = true
+	t.writeMu.Unlock()
+
+	if !wasClosed {
+		log.Printf("transcoder[%s]: ffmpeg exited on its own: %v — pipeline dead, waiting for Close", t.label, err)
+	}
+	close(t.doneCh)
+}
 
 func (t *Transcoder) drainStderr(r io.Reader) {
 	buf := make([]byte, 4096)
@@ -246,6 +281,7 @@ func (t *Transcoder) drainStderr(r io.Reader) {
 // = one complete frame. The RTP timestamp is derived from a frame counter at
 // the 90 kHz WebRTC clock rate.
 func (t *Transcoder) readLoop() {
+	defer close(t.readDone)
 	scanner := bufio.NewScanner(t.stdout)
 	// Allow large NAL units (IDR slices at 1080p can exceed default 64KB).
 	scanner.Buffer(make([]byte, 1<<20), 8<<20)
@@ -288,6 +324,11 @@ func (t *Transcoder) readLoop() {
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		log.Printf("transcoder[%s]: read NALU: %v", t.label, err)
+	} else {
+		// EOF is normal on Close but the only stdout-side signal of a
+		// spontaneous ffmpeg death — always log it so a dying transcoder
+		// never disappears silently (the reaper logs the exit status next).
+		log.Printf("transcoder[%s]: ffmpeg stdout closed", t.label)
 	}
 }
 

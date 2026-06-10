@@ -120,5 +120,8 @@ func (r *DailyRotator) Close() error {
 	}
 	err := r.current.Close()
 	r.current = nil
+	// Force the day-change check on the next Write: without this, a Write
+	// arriving the same day would skip rotateLocked and hit a nil r.current.
+	r.day = ""
 	return err
 }
