@@ -17,6 +17,8 @@ info:
     serveur sur le port UDP exposé (60000 par défaut).
 
 servers:
+  - url: https://192.168.30.7:8443
+    description: Production (LAN, certificat auto-signé)
   - url: https://192.168.10.33:8443
     description: Dev (LAN, certificat auto-signé)
   - url: https://localhost:8443
@@ -35,6 +37,24 @@ tags:
     description: Endpoints WebSocket (relay et debug).
 
 paths:
+  /health:
+    get:
+      summary: Liveness probe
+      description: |
+        Sonde de vie utilisée par le healthcheck Docker et le script de
+        déploiement. Non authentifiée (volontairement), ne divulgue rien.
+      security: []
+      responses:
+        '200':
+          description: Le serveur est vivant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+              example: { status: ok }
+
   /api/cameras:
     get:
       tags: [cameras]
@@ -74,10 +94,17 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
     post:
       tags: [cameras]
-      summary: Enregistre une nouvelle caméra
+      summary: Enregistre ou met à jour une caméra (upsert)
       description: |
-        Crée une entrée caméra dans le store en mémoire du serveur. Le store
-        est volatile : les caméras sont perdues au restart, à ré-injecter.
+        Crée ou remplace l'entrée caméra portant cet `id` (upsert) : re-POSTer
+        le même `id` met à jour les URLs — c'est le mécanisme de propagation
+        des rotations de mot de passe / changements d'IP (le backend re-POST
+        toutes les caméras périodiquement). Le store est persistant
+        (`--store-path`, JSON sur disque) et survit aux restarts.
+
+        Contraintes de validation : `id` et `site_id` doivent matcher
+        `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` ; `main_url`/`sub_url` doivent
+        être des URLs `rtsp://` ou `rtsps://` avec un host.
       requestBody:
         required: true
         content:
@@ -102,26 +129,26 @@ paths:
                   sub_url: rtsp://admin:password@192.168.20.7/Streaming/Channels/102
       responses:
         '201':
-          description: Caméra créée
+          description: Caméra créée (le `id` n'existait pas)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Camera' }
+        '200':
+          description: Caméra existante remplacée (upsert)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Camera' }
         '400':
           description: |
             Corps invalide. Erreurs possibles : champ obligatoire manquant
-            (`id`, `site_id`, `main_url`, `sub_url`), `type` autre que
+            (`id`, `site_id`, `main_url`, `sub_url`), `id`/`site_id` hors du
+            charset autorisé, URL non `rtsp(s)://`, `type` autre que
             `camera`/`intercom`, JSON invalide.
           content:
             text/plain:
               schema: { type: string }
               example: "id, site_id, main_url, and sub_url are required"
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '409':
-          description: Une caméra avec ce `id` existe déjà
-          content:
-            text/plain:
-              schema: { type: string }
-              example: "camera cam1 already exists"
 
   /api/cameras/{id}:
     parameters:
@@ -260,8 +287,12 @@ paths:
         Renvoie tels quels les messages envoyés. Envoyer
         `{"type":"stop"}` ferme la connexion. Utilisé pour valider le
         chemin TLS/WS en bout de pipeline.
+
+        N'existe que si le serveur tourne avec `--enable-test-pages`
+        (désactivé par défaut, jamais en production).
       responses:
         '101': { description: Switching Protocols (WebSocket) }
+        '404': { description: Le serveur tourne sans --enable-test-pages }
 
 components:
   securitySchemes:

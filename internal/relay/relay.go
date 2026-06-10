@@ -151,7 +151,11 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 	r.tlsCfg = tlsCfg
 
-	r.reconcile() // first pass synchronously so the WS already has streams on connect
+	// First pass before the WS dial. The adds themselves run in goroutines
+	// (slow RTSP handshakes), so some streams may announce via ctrlCh only
+	// after the WS is up — the snapshot re-announce in connectAndStream and
+	// the ctrlCh queue cover both orderings.
+	r.reconcile()
 
 	go r.reconcileLoop(ctx)
 	go func() {
