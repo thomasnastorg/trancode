@@ -27,6 +27,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -41,11 +42,20 @@ const (
 	rtpMTU         = 1200
 )
 
+// stdinWriteTimeout bounds each write to ffmpeg's stdin. A live-but-frozen
+// ffmpeg that stops draining stdin would otherwise block the writer forever
+// while it holds writeMu — wedging the whole ingest connection with no
+// signal (Done only fires when stdout closes).
+const stdinWriteTimeout = 5 * time.Second
+
 // Transcoder wraps an ffmpeg HEVC->H.264 subprocess.
 type Transcoder struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	// stdinFile is stdin downcast to *os.File when possible, to set write
+	// deadlines (supported on pipes since Go 1.10).
+	stdinFile *os.File
+	stdout    io.ReadCloser
 
 	label    string
 	onPacket func(pkt *rtp.Packet)
@@ -175,16 +185,18 @@ func New(cfg Config) (*Transcoder, error) {
 		return nil, fmt.Errorf("ffmpeg start: %w", err)
 	}
 
+	stdinFile, _ := stdin.(*os.File)
 	t := &Transcoder{
-		cmd:      cmd,
-		stdin:    stdin,
-		stdout:   stdout,
-		label:    cfg.Label,
-		onPacket: cfg.OnPacket,
-		ssrc:     rand.Uint32(), // nolint:gosec
-		fps:      cfg.FPS,
-		readDone: make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		cmd:       cmd,
+		stdin:     stdin,
+		stdinFile: stdinFile,
+		stdout:    stdout,
+		label:     cfg.Label,
+		onPacket:  cfg.OnPacket,
+		ssrc:      rand.Uint32(), // nolint:gosec
+		fps:       cfg.FPS,
+		readDone:  make(chan struct{}),
+		doneCh:    make(chan struct{}),
 	}
 
 	go t.drainStderr(stderr)
@@ -204,6 +216,9 @@ func (t *Transcoder) WriteAnnexB(data []byte) error {
 	defer t.writeMu.Unlock()
 	if t.closed {
 		return io.ErrClosedPipe
+	}
+	if t.stdinFile != nil {
+		_ = t.stdinFile.SetWriteDeadline(time.Now().Add(stdinWriteTimeout))
 	}
 	_, err := t.stdin.Write(data)
 	return err

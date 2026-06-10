@@ -490,6 +490,21 @@ func (r *Relay) connectAndStream(ctx context.Context) error {
 		return nil
 	})
 
+	// Drop whatever media accumulated while the WS was down: those packets
+	// are seconds old (useless for live viewing), and worse, they may carry
+	// indices of streams removed during the outage — indices the 5 s delayed
+	// release may have already recycled to NEW streams. Without this purge,
+	// stale bitstream from a torn-down session could be delivered under a
+	// fresh stream's index right after the snapshot re-announce below.
+drain:
+	for {
+		select {
+		case <-r.rtpCh:
+		default:
+			break drain
+		}
+	}
+
 	conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
 	hello, _ := json.Marshal(proto.HelloMsg{Type: "hello", SiteID: r.cfg.SiteID})
 	if err := conn.WriteMessage(websocket.TextMessage, hello); err != nil {

@@ -174,6 +174,20 @@ func (k *KeyframeTrack) WriteRTP(pkt *rtp.Packet) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
+	if k.Kind() == webrtc.RTPCodecTypeAudio {
+		// Stateless codecs (PCMU): every packet decodes independently, there
+		// is no keyframe to cache or replay. Skip the AU bookkeeping and
+		// anchor new bindings on their first packet — gating on the RTP
+		// marker bit would leave audio mute until the next talkspurt
+		// (RFC 3551 marker semantics) after every (re)subscription.
+		for _, b := range k.bindings {
+			b.needsBootstrap = false
+			b.waitForAUStart = false
+			_ = b.writeLive(pkt)
+		}
+		return nil
+	}
+
 	if len(k.currentAU) >= maxAUPackets {
 		// AU never terminated (no marker bit seen): drop it instead of
 		// growing without bound on a malformed source.

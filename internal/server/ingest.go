@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -139,8 +140,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	streams := make(map[uint8]*streamState)
 	defer func() {
-		for _, st := range streams {
-			s.closeStream(st, owner)
+		// Delete as we go so closeStream's keyStillFed check sees only the
+		// entries not yet torn down (two indices can feed the same key after
+		// a lost stream_stop — exactly one of them must unregister it).
+		for idx, st := range streams {
+			delete(streams, idx)
+			s.closeStream(st, streams, owner)
 		}
 	}()
 
@@ -215,7 +220,8 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState,
 		}
 
 		if old, exists := streams[ss.Index]; exists {
-			s.closeStream(old, owner)
+			delete(streams, ss.Index)
+			s.closeStream(old, streams, owner)
 		}
 
 		if ss.Kind == "audio" {
@@ -339,8 +345,8 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState,
 			return
 		}
 		if st, exists := streams[ss.Index]; exists {
-			s.closeStream(st, owner)
 			delete(streams, ss.Index)
+			s.closeStream(st, streams, owner)
 			log.Printf("stream stopped: %s (index=%d)", ss.CameraID, ss.Index)
 		}
 	}
@@ -365,23 +371,33 @@ func (s *Server) newTranscoder(st *streamState) (*transcoder.Transcoder, error) 
 	})
 }
 
-// maybeRestartTranscoder replaces a dead transcoder (ffmpeg crashed or was
-// OOM-killed mid-stream) so viewers recover without waiting for a full
-// stream restart. Throttled to one attempt per 5 s; runs on the single WS
-// reader goroutine so st mutations are race-free.
-func (s *Server) maybeRestartTranscoder(st *streamState) {
-	select {
-	case <-st.tc.Done():
-		// ffmpeg is really gone (reaped) — restart below.
-	default:
-		// Transient write error on a live process; leave it alone.
-		return
+// maybeRestartTranscoder replaces a dead or frozen transcoder (ffmpeg
+// crashed, was OOM-killed, or stopped draining stdin) so viewers recover
+// without waiting for a full stream restart. Throttled to one attempt per
+// 5 s; runs on the single WS reader goroutine so st mutations are race-free.
+func (s *Server) maybeRestartTranscoder(st *streamState, writeErr error) {
+	if !errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		// A frozen-alive ffmpeg surfaces as a stdin write timeout and must
+		// be killed; any other write error only warrants a restart if the
+		// process is actually gone (reaped → Done closed).
+		select {
+		case <-st.tc.Done():
+		default:
+			// Transient write error on a live process; leave it alone.
+			return
+		}
 	}
 	if time.Since(st.tcRestartAt) < 5*time.Second {
 		return
 	}
 	st.tcRestartAt = time.Now()
 	st.tc.Close()
+	// The replacement ffmpeg restarts seq/timestamp at 0 and the old one may
+	// have died mid-AU, leaving fragments of the previous bitstream in the
+	// track's AU buffer. Re-bootstrap the track exactly like a stream
+	// restart, otherwise new subscribers cache a corrupt keyframe and
+	// existing ones see a wild sequence jump.
+	st.videoTrack.ResetForNewSource()
 	tc, err := s.newTranscoder(st)
 	if err != nil {
 		log.Printf("ingest: transcoder restart failed for %s/%s: %v", st.cameraID, st.stream, err)
@@ -460,19 +476,39 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 		if st.tc != nil {
 			if err := st.tc.WriteAnnexB(nalu); err != nil {
 				log.Printf("ingest: transcoder write failed for %s/%s: %v", st.cameraID, st.stream, err)
-				s.maybeRestartTranscoder(st)
+				s.maybeRestartTranscoder(st, err)
 			}
 		}
 	}
 }
 
-func (s *Server) closeStream(st *streamState, owner uint64) {
+// keyStillFed reports whether another video streamState in this connection
+// still feeds the same StreamKey. Happens after a lost stream_stop: the same
+// camera/stream gets re-announced under a new index while the stale entry
+// lingers at the old one — tearing the stale entry down must not deactivate
+// the live track.
+func keyStillFed(streams map[uint8]*streamState, key StreamKey) bool {
+	for _, st := range streams {
+		if st.key == key && st.audioTrack == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// closeStream tears down st. The caller must have already removed st from
+// streams (keyStillFed inspects the remaining entries only).
+func (s *Server) closeStream(st *streamState, streams map[uint8]*streamState, owner uint64) {
 	if st.audioTrack != nil {
 		// Audio streams share the StreamKey with their video sibling — only
 		// unregister at the key level when the video side goes away.
 		return
 	}
-	s.tracks.Unregister(st.key, owner)
+	if keyStillFed(streams, st.key) {
+		log.Printf("ingest: %s/%s still fed by another index — track left active", st.cameraID, st.stream)
+	} else {
+		s.tracks.Unregister(st.key, owner)
+	}
 	if st.tc != nil {
 		st.tc.Close()
 		st.tc = nil
