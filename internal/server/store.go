@@ -120,7 +120,12 @@ func (s *Store) Add(cam *proto.Camera) error {
 func (s *Store) Upsert(cam *proto.Camera) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, existed := s.cameras[cam.ID]
+	old, existed := s.cameras[cam.ID]
+	if existed && *old == *cam {
+		// The backend re-POSTs every camera every 5 min; skip the disk
+		// rewrite (held under s.mu, blocking all reads) when nothing changed.
+		return true
+	}
 	s.cameras[cam.ID] = cam
 	s.flushLocked()
 	return existed

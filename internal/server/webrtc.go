@@ -43,14 +43,24 @@ func (s *Server) handleWebRTCOffer(w http.ResponseWriter, r *http.Request) {
 	cameraID, stream := parts[0], parts[1]
 
 	key := StreamKey{CameraID: cameraID, Stream: stream}
-	entry := s.tracks.Get(key)
-	if entry == nil {
+	// Snapshot under the registry lock: entry fields are mutated by
+	// Register/RegisterAudio on the ingest goroutine — reading the live
+	// pointer here was a data race.
+	entry, ok := s.tracks.Snapshot(key)
+	if !ok {
 		http.Error(w, "stream not active", http.StatusNotFound)
+		return
+	}
+	if entry.Track == nil {
+		// Audio registered before video (relay message ordering) or an
+		// audio-only device: there is nothing to watch yet. Without this
+		// guard, AddTrack on the nil video track panicked in pion.
+		http.Error(w, "video track not ready", http.StatusServiceUnavailable)
 		return
 	}
 
 	var req sdpEnvelope
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -135,6 +145,13 @@ func (s *Server) handleWebRTCOffer(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(15 * time.Second):
 			reason = "never_connected_15s"
 			abortBeforeConn = true
+			// ICE never completed (filtered UDP, client gone right after the
+			// offer). Without an explicit Close the PC lingers in
+			// connecting/new — SRTP state, track binding and a UDP-mux slot
+			// leak per abandoned session — since OnConnectionStateChange only
+			// closes on Failed/Closed and pion's ICE timers can be slow to
+			// reach Failed.
+			pc.Close()
 		}
 		if abortBeforeConn {
 			log.Printf("webrtc: subscribe_session_rtp_sent session=%s device=%s/%s peer=%s video_packets_sent=0 tt_connect_ms=-1 sample_ms=0 close_reason=%s",

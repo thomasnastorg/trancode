@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"math/rand"
 	"strings"
 	"sync"
@@ -36,11 +37,26 @@ type KeyframeTrack struct {
 	currentIsKey bool
 	keyframeAU   []*rtp.Packet
 
+	// auOverflows counts AUs dropped because they exceeded maxAUPackets
+	// without ever carrying an RTP marker bit (broken encoder / relay bug).
+	// Without the cap, currentAU grows without bound — the input is external.
+	auOverflows uint64
+
+	// unboundSent accumulates packetsSent from bindings that have since
+	// unbound, keeping PacketsSent monotonic: summing only live bindings made
+	// the counter regress on unbind, and the per-session delta in
+	// handleWebRTCOffer underflowed to ~1.8e19 in the diag logs.
+	unboundSent uint64
+
 	// writeRTPCalls counts every call to WriteRTP (i.e. every packet the
 	// upstream ingest fed to this track). Compare against PacketsSent (which
 	// counts successful pion writer hops) to localise where media is dropped.
 	writeRTPCalls atomic.Uint64
 }
+
+// maxAUPackets bounds the in-progress AU buffer (~1.2 MB at the 1200-byte
+// RTP MTU) — far above any legitimate IDR at our bitrates.
+const maxAUPackets = 1024
 
 type kfBinding struct {
 	id          string
@@ -63,6 +79,12 @@ type kfBinding struct {
 	nextReplaySeq uint16
 	seqOffset     uint16
 	seqOffsetSet  bool
+
+	// lastSentSeq is the sequence number of the last packet written to this
+	// binding (replay or live). ResetForNewSource anchors the next replay
+	// right after it so the subscriber sees a contiguous sequence across a
+	// source restart.
+	lastSentSeq uint16
 
 	// packetsSent counts RTP packets successfully written to this binding's
 	// writer (replay + live, both video and audio depending on track kind).
@@ -110,6 +132,7 @@ func (k *KeyframeTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParam
 		writer:         ctx.WriteStream(),
 		startSeq:       startSeq,
 		nextReplaySeq:  startSeq,
+		lastSentSeq:    startSeq - 1,
 		needsBootstrap: true,
 	}
 
@@ -125,6 +148,7 @@ func (k *KeyframeTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 	defer k.mu.Unlock()
 	for i, b := range k.bindings {
 		if b.id == ctx.ID() {
+			k.unboundSent += b.packetsSent.Load()
 			k.bindings = append(k.bindings[:i], k.bindings[i+1:]...)
 			return nil
 		}
@@ -136,17 +160,31 @@ func (k *KeyframeTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 // internal AU / keyframe buffer. Bindings that haven't been bootstrapped yet
 // receive a replay of the latest cached keyframe AU first, then this live
 // packet.
+//
+// The mutex is held for the whole call, binding writes included: per-binding
+// state (needsBootstrap, waitForAUStart, seqOffset, nextReplaySeq) used to be
+// mutated after unlock, which raced when two ingest connections briefly fed
+// the same track (relay reconnect with the old TCP session still half-open).
+// The writers underneath are non-blocking UDP/SRTP hops, so the added hold
+// time is negligible.
 func (k *KeyframeTrack) WriteRTP(pkt *rtp.Packet) error {
 	k.writeRTPCalls.Add(1)
 	stored := &rtp.Packet{Header: pkt.Header, Payload: append([]byte(nil), pkt.Payload...)}
 
-	type pending struct {
-		b      *kfBinding
-		replay []*rtp.Packet
-		skip   bool
-	}
-
 	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if len(k.currentAU) >= maxAUPackets {
+		// AU never terminated (no marker bit seen): drop it instead of
+		// growing without bound on a malformed source.
+		k.auOverflows++
+		if k.auOverflows%100 == 1 {
+			log.Printf("keyframetrack %s: dropped oversized AU (>%d packets, marker bit missing?) overflows=%d",
+				k.id, maxAUPackets, k.auOverflows)
+		}
+		k.currentAU = nil
+		k.currentIsKey = false
+	}
 	k.currentAU = append(k.currentAU, stored)
 	if k.isKeyframePayload(pkt.Payload) {
 		k.currentIsKey = true
@@ -159,55 +197,58 @@ func (k *KeyframeTrack) WriteRTP(pkt *rtp.Packet) error {
 		k.currentIsKey = false
 	}
 
-	todos := make([]pending, 0, len(k.bindings))
 	for _, b := range k.bindings {
-		t := pending{b: b}
 		if b.needsBootstrap {
-			if len(k.keyframeAU) > 0 {
-				t.replay = append([]*rtp.Packet(nil), k.keyframeAU...)
-				b.needsBootstrap = false
-			} else {
+			if len(k.keyframeAU) == 0 {
 				// Stay silent until a keyframe is cached — sending live
 				// P-frames before any IDR drops the decoder into an
 				// unrecoverable state (black screen / infinite loading).
-				t.skip = true
+				continue
 			}
-		}
-		todos = append(todos, t)
-	}
-	k.mu.Unlock()
-
-	for _, t := range todos {
-		if t.skip {
-			continue
-		}
-		if len(t.replay) > 0 {
+			b.needsBootstrap = false
 			// Rewrite replay timestamps to one full frame period (~3600 at
 			// 90kHz/25fps) before the live TS — close enough not to look
 			// like a stale frame, far enough not to be a duplicate.
 			replayTS := pkt.Timestamp - 3600
-			for _, r := range t.replay {
-				_ = t.b.writeReplay(r, replayTS)
+			for _, r := range k.keyframeAU {
+				_ = b.writeReplay(r, replayTS)
 			}
 			// Gate live packets until the in-progress AU ends, so the
 			// subscriber doesn't get a partial FU-A whose start it missed.
-			t.b.waitForAUStart = true
+			b.waitForAUStart = !pkt.Marker
+			continue
+		}
+
+		if b.waitForAUStart {
 			if pkt.Marker {
-				t.b.waitForAUStart = false
+				b.waitForAUStart = false
 			}
 			continue
 		}
 
-		if t.b.waitForAUStart {
-			if pkt.Marker {
-				t.b.waitForAUStart = false
-			}
-			continue
-		}
-
-		_ = t.b.writeLive(pkt)
+		_ = b.writeLive(pkt)
 	}
 	return nil
+}
+
+// ResetForNewSource prepares the track for a fresh upstream session (stream
+// restart after camera reboot / relay reconnect) while keeping every bound
+// subscriber attached. The cached keyframe belongs to the previous bitstream
+// and the new session's RTP sequence numbers are unrelated, so each binding
+// goes back to bootstrap mode and re-anchors its sequence mapping right after
+// the last packet it sent.
+func (k *KeyframeTrack) ResetForNewSource() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.currentAU = nil
+	k.currentIsKey = false
+	k.keyframeAU = nil
+	for _, b := range k.bindings {
+		b.needsBootstrap = true
+		b.waitForAUStart = false
+		b.seqOffsetSet = false
+		b.nextReplaySeq = b.lastSentSeq + 1
+	}
 }
 
 // --- binding writes ---
@@ -219,6 +260,7 @@ func (b *kfBinding) writeReplay(pkt *rtp.Packet, ts uint32) error {
 	h.SequenceNumber = b.nextReplaySeq
 	h.Timestamp = ts
 	b.nextReplaySeq++
+	b.lastSentSeq = h.SequenceNumber
 	_, err := b.writer.WriteRTP(&h, pkt.Payload)
 	if err == nil {
 		b.packetsSent.Add(1)
@@ -238,6 +280,7 @@ func (b *kfBinding) writeLive(pkt *rtp.Packet) error {
 	h.SSRC = uint32(b.ssrc)
 	h.PayloadType = uint8(b.payloadType)
 	h.SequenceNumber = pkt.SequenceNumber + b.seqOffset
+	b.lastSentSeq = h.SequenceNumber
 	_, err := b.writer.WriteRTP(&h, pkt.Payload)
 	if err == nil {
 		b.packetsSent.Add(1)
@@ -246,14 +289,15 @@ func (b *kfBinding) writeLive(pkt *rtp.Packet) error {
 }
 
 // PacketsSent returns the cumulative number of RTP packets successfully
-// written across every currently-bound subscriber. Snapshot the value before
-// adding a new subscriber and again ~2 s later to detect "0 RTP delivered"
-// regressions per session (single-user diagnostic; concurrent subscribers
-// share the same counter).
+// written across every subscriber this track has ever had (monotonic:
+// unbound subscribers' counts are folded into unboundSent so a departing
+// viewer can't make the total regress mid-diagnostic). Snapshot the value
+// before adding a new subscriber and again ~2 s later to detect "0 RTP
+// delivered" regressions per session.
 func (k *KeyframeTrack) PacketsSent() uint64 {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	var total uint64
+	total := k.unboundSent
 	for _, b := range k.bindings {
 		total += b.packetsSent.Load()
 	}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +46,18 @@ var (
 	ingestPacketsDroppedUnknownIdx atomic.Uint64
 )
 
+// ingestConnSeq hands each ingest WS connection a unique owner ID. The track
+// registry uses it to make Unregister conditional on ownership: when a relay
+// reconnects while its previous TCP session is still half-open, the old
+// connection's deferred teardown must not deactivate entries the new
+// connection has re-claimed (21/05 incident pattern).
+var ingestConnSeq atomic.Uint64
+
+// safeIDRe whitelists camera IDs and stream names coming from external input
+// (relay control messages, HTTP API). They end up in file paths (archival)
+// and track IDs, so path separators and dot-runs must never get through.
+var safeIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
@@ -61,6 +76,12 @@ type streamState struct {
 	fd         *os.File
 	key        StreamKey
 	tc         *transcoder.Transcoder
+	// tcRestartAt throttles transcoder auto-restarts after a spontaneous
+	// ffmpeg death (at most one attempt per 5 s).
+	tcRestartAt time.Time
+	// videoTrack is the fan-out track this stream feeds, captured at
+	// registration so the per-packet hot path doesn't hit the registry.
+	videoTrack *KeyframeTrack
 	// audioTrack is set for audio streamStates; video streamStates leave it nil.
 	audioTrack *KeyframeTrack
 }
@@ -107,7 +128,8 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		log.Printf("ingest: invalid hello message: %v", err)
 		return
 	}
-	log.Printf("relay connected: %s", hello.SiteID)
+	owner := ingestConnSeq.Add(1)
+	log.Printf("relay connected: %s (conn=%d)", hello.SiteID, owner)
 
 	ack, _ := json.Marshal(map[string]string{"type": "hello_ack"})
 	if err := conn.WriteMessage(websocket.TextMessage, ack); err != nil {
@@ -118,7 +140,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	streams := make(map[uint8]*streamState)
 	defer func() {
 		for _, st := range streams {
-			s.closeStream(st)
+			s.closeStream(st, owner)
 		}
 	}()
 
@@ -152,7 +174,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		conn.SetReadDeadline(time.Now().Add(ingestPongWait))
 
 		if msgType == websocket.TextMessage {
-			s.handleIngestControl(msg, streams)
+			s.handleIngestControl(msg, streams, owner)
 			continue
 		}
 
@@ -162,7 +184,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState) {
+func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState, owner uint64) {
 	var base struct {
 		Type string `json:"type"`
 	}
@@ -187,14 +209,18 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			log.Printf("ingest: invalid stream_start: %v", err)
 			return
 		}
+		if !safeIDRe.MatchString(ss.CameraID) || !safeIDRe.MatchString(ss.Stream) {
+			log.Printf("ingest: rejected stream_start with unsafe camera_id=%q stream=%q", ss.CameraID, ss.Stream)
+			return
+		}
 
 		if old, exists := streams[ss.Index]; exists {
-			s.closeStream(old)
+			s.closeStream(old, owner)
 		}
 
 		if ss.Kind == "audio" {
 			key := StreamKey{CameraID: ss.CameraID, Stream: ss.Stream}
-			entry, err := s.tracks.RegisterAudio(key, ss.Codec)
+			track, err := s.tracks.RegisterAudio(key, ss.Codec, owner)
 			if err != nil {
 				log.Printf("ingest: audio register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
 				return
@@ -204,7 +230,7 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 				stream:     ss.Stream,
 				codec:      ss.Codec,
 				key:        key,
-				audioTrack: entry.AudioTrack,
+				audioTrack: track,
 			}
 			log.Printf("audio stream started: %s/%s (index=%d, codec=%s)", ss.CameraID, ss.Stream, ss.Index, ss.Codec)
 			return
@@ -223,11 +249,20 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			st.depackH265 = &codecs.H265Packet{}
 		}
 
-		spsBytes, _ := base64.StdEncoding.DecodeString(ss.SPS)
-		ppsBytes, _ := base64.StdEncoding.DecodeString(ss.PPS)
+		spsBytes, err := base64.StdEncoding.DecodeString(ss.SPS)
+		if err != nil {
+			log.Printf("ingest: %s/%s corrupt SPS in stream_start: %v", ss.CameraID, ss.Stream, err)
+		}
+		ppsBytes, err := base64.StdEncoding.DecodeString(ss.PPS)
+		if err != nil {
+			log.Printf("ingest: %s/%s corrupt PPS in stream_start: %v", ss.CameraID, ss.Stream, err)
+		}
 		var vpsBytes []byte
 		if ss.VPS != "" {
-			vpsBytes, _ = base64.StdEncoding.DecodeString(ss.VPS)
+			vpsBytes, err = base64.StdEncoding.DecodeString(ss.VPS)
+			if err != nil {
+				log.Printf("ingest: %s/%s corrupt VPS in stream_start: %v", ss.CameraID, ss.Stream, err)
+			}
 		}
 
 		// Archival to disk is opt-in (--output-dir=""): when enabled, open
@@ -269,29 +304,19 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 		// H.264 is also the only path that has hardware encoder support if a
 		// GPU is added later (NVENC / QSV / VAAPI all support H.264 baseline).
 		trackCodec := "h264"
-		entry, err := s.tracks.Register(st.key, trackCodec)
+		track, err := s.tracks.Register(st.key, trackCodec, owner)
 		if err != nil {
 			log.Printf("ingest: track register failed for %s/%s: %v", ss.CameraID, ss.Stream, err)
 			st.fd.Close()
 			return
 		}
-		track := entry.Track
+		st.videoTrack = track
 
 		if isH265 {
-			tc, err := transcoder.New(transcoder.Config{
-				Label:       fmt.Sprintf("%s/%s", ss.CameraID, ss.Stream),
-				Height:      s.transcodeHeight,
-				BitrateKbps: s.transcodeBitrate,
-				FPS:         s.transcodeFPS,
-				OnPacket: func(pkt *rtp.Packet) {
-					if err := track.WriteRTP(pkt); err != nil && err != io.ErrClosedPipe {
-						log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
-					}
-				},
-			})
+			tc, err := s.newTranscoder(st)
 			if err != nil {
 				log.Printf("ingest: failed to start transcoder for %s/%s: %v — H.265 stream won't be browser-playable", ss.CameraID, ss.Stream, err)
-				s.tracks.Unregister(st.key)
+				s.tracks.Unregister(st.key, owner)
 				st.fd.Close()
 				return
 			}
@@ -314,11 +339,56 @@ func (s *Server) handleIngestControl(msg []byte, streams map[uint8]*streamState)
 			return
 		}
 		if st, exists := streams[ss.Index]; exists {
-			s.closeStream(st)
+			s.closeStream(st, owner)
 			delete(streams, ss.Index)
 			log.Printf("stream stopped: %s (index=%d)", ss.CameraID, ss.Index)
 		}
 	}
+}
+
+// newTranscoder spawns the HEVC→H.264 ffmpeg pipeline feeding st's video
+// track. Factored out so the data path can restart a spontaneously-dead
+// ffmpeg (see maybeRestartTranscoder).
+func (s *Server) newTranscoder(st *streamState) (*transcoder.Transcoder, error) {
+	track := st.videoTrack
+	label := fmt.Sprintf("%s/%s", st.cameraID, st.stream)
+	return transcoder.New(transcoder.Config{
+		Label:       label,
+		Height:      s.transcodeHeight,
+		BitrateKbps: s.transcodeBitrate,
+		FPS:         s.transcodeFPS,
+		OnPacket: func(pkt *rtp.Packet) {
+			if err := track.WriteRTP(pkt); err != nil && err != io.ErrClosedPipe {
+				log.Printf("track write %s: %v", label, err)
+			}
+		},
+	})
+}
+
+// maybeRestartTranscoder replaces a dead transcoder (ffmpeg crashed or was
+// OOM-killed mid-stream) so viewers recover without waiting for a full
+// stream restart. Throttled to one attempt per 5 s; runs on the single WS
+// reader goroutine so st mutations are race-free.
+func (s *Server) maybeRestartTranscoder(st *streamState) {
+	select {
+	case <-st.tc.Done():
+		// ffmpeg is really gone (reaped) — restart below.
+	default:
+		// Transient write error on a live process; leave it alone.
+		return
+	}
+	if time.Since(st.tcRestartAt) < 5*time.Second {
+		return
+	}
+	st.tcRestartAt = time.Now()
+	st.tc.Close()
+	tc, err := s.newTranscoder(st)
+	if err != nil {
+		log.Printf("ingest: transcoder restart failed for %s/%s: %v", st.cameraID, st.stream, err)
+		return
+	}
+	st.tc = tc
+	log.Printf("ingest: transcoder restarted for %s/%s after spontaneous ffmpeg exit", st.cameraID, st.stream)
 }
 
 func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
@@ -359,14 +429,19 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 
 	// H.264 passthrough: write the original RTP to the WebRTC track directly.
 	// H.265: the transcoder produces H.264 RTP via its OnPacket callback,
-	// so we feed it Annex-B and let it write to the track itself.
-	if st.tc == nil {
-		entry := s.tracks.Get(st.key)
-		if entry != nil {
-			if err := entry.Track.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
-				log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
-			}
+	// so we feed it Annex-B and let it write to the track itself. The track
+	// is captured at registration — no registry lookup on the hot path.
+	if st.tc == nil && st.videoTrack != nil {
+		if err := st.videoTrack.WriteRTP(&pkt); err != nil && err != io.ErrClosedPipe {
+			log.Printf("track write %s/%s: %v", st.cameraID, st.stream, err)
 		}
+	}
+
+	// Depacketization to Annex-B only feeds archival and the transcoder —
+	// skip the work entirely when neither consumer exists (passthrough
+	// without archival, i.e. the common case).
+	if st.file == nil && st.tc == nil {
+		return
 	}
 
 	var nalu []byte
@@ -385,18 +460,19 @@ func (s *Server) handleIngestData(msg []byte, streams map[uint8]*streamState) {
 		if st.tc != nil {
 			if err := st.tc.WriteAnnexB(nalu); err != nil {
 				log.Printf("ingest: transcoder write failed for %s/%s: %v", st.cameraID, st.stream, err)
+				s.maybeRestartTranscoder(st)
 			}
 		}
 	}
 }
 
-func (s *Server) closeStream(st *streamState) {
+func (s *Server) closeStream(st *streamState, owner uint64) {
 	if st.audioTrack != nil {
 		// Audio streams share the StreamKey with their video sibling — only
 		// unregister at the key level when the video side goes away.
 		return
 	}
-	s.tracks.Unregister(st.key)
+	s.tracks.Unregister(st.key, owner)
 	if st.tc != nil {
 		st.tc.Close()
 		st.tc = nil
@@ -413,9 +489,10 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	if s.token == "" {
 		return true
 	}
-	auth := r.Header.Get("Authorization")
-	if auth == "Bearer "+s.token {
-		return true
+	candidate := r.URL.Query().Get("token")
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		candidate = strings.TrimPrefix(auth, "Bearer ")
 	}
-	return r.URL.Query().Get("token") == s.token
+	// Constant-time compare: == leaks the match length/prefix through timing.
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.token)) == 1
 }

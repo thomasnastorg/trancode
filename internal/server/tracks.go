@@ -16,12 +16,31 @@ type StreamKey struct {
 
 // TrackEntry holds the video (and optional audio) WebRTC fan-out tracks for a
 // single ingest stream.
+//
+// Entries are NEVER deleted once created: a stream restart (camera reboot,
+// relay reconnect) re-registers the same key and must reuse the same
+// KeyframeTrack instances, because every subscribed PeerConnection is bound to
+// those exact objects. Swapping in a fresh track on restart left all connected
+// viewers bound to an orphan no one fed anymore — permanent black screen until
+// a manual refresh.
 type TrackEntry struct {
 	Key        StreamKey
 	Codec      string
 	Track      *KeyframeTrack
 	AudioCodec string
 	AudioTrack *KeyframeTrack
+
+	// owner is the ingest-connection ID that last registered this entry.
+	// Unregister is a no-op for any other owner: when a relay reconnects
+	// while its previous TCP session is still half-open (≤ 30 s watchdog
+	// window), the old connection's deferred teardown must not deactivate
+	// the entry the new connection just claimed (21/05 incident pattern).
+	owner uint64
+
+	// active gates new subscriptions: false between a stream_stop and the
+	// next stream_start (handleWebRTCOffer answers 404), while the tracks
+	// stay alive for already-bound subscribers.
+	active bool
 }
 
 // TrackRegistry maps StreamKey → TrackEntry. The track receives RTP packets
@@ -36,14 +55,31 @@ func NewTrackRegistry() *TrackRegistry {
 	return &TrackRegistry{tracks: make(map[StreamKey]*TrackEntry)}
 }
 
-// Register creates a video track entry for the given key/codec. The audio
-// track for the same key is attached separately via RegisterAudio so video
-// and audio are bundled in one TrackEntry.
-func (r *TrackRegistry) Register(key StreamKey, codec string) (*TrackEntry, error) {
+// Register creates (or reactivates) the video track for key/codec on behalf
+// of ingest connection owner, and returns the track the caller must feed. The
+// audio track for the same key is attached separately via RegisterAudio so
+// video and audio are bundled in one TrackEntry.
+func (r *TrackRegistry) Register(key StreamKey, codec string, owner uint64) (*KeyframeTrack, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.tracks[key]; ok && existing.Track != nil {
-		return existing, nil
+
+	entry, ok := r.tracks[key]
+	if !ok {
+		entry = &TrackEntry{Key: key}
+		r.tracks[key] = entry
+	}
+
+	if entry.Track != nil && entry.Codec == codec {
+		// Stream restart: reuse the existing fan-out track so subscribers
+		// bound to it keep receiving after the source comes back. Reset its
+		// AU/keyframe state — the new RTSP session has fresh sequence
+		// numbers and the cached keyframe belongs to the old bitstream.
+		entry.Track.ResetForNewSource()
+		entry.owner = owner
+		entry.active = true
+		log.Printf("tracks: re-registered %s/%s video codec=%s (track reused, owner=%d)",
+			key.CameraID, key.Stream, codec, owner)
+		return entry.Track, nil
 	}
 
 	var cap webrtc.RTPCodecCapability
@@ -74,34 +110,51 @@ func (r *TrackRegistry) Register(key StreamKey, codec string) (*TrackEntry, erro
 		return nil, fmt.Errorf("unsupported codec %q for WebRTC track", codec)
 	}
 
+	if entry.Track != nil {
+		// Codec changed across restarts (e.g. camera reconfigured H.264→H.265
+		// passthrough/transcode flip). Subscribers bound to the old track
+		// can't follow a codec change mid-PC; they need to re-subscribe.
+		log.Printf("tracks: %s/%s codec changed %s→%s — existing subscribers must reconnect",
+			key.CameraID, key.Stream, entry.Codec, codec)
+	}
+
 	trackID := fmt.Sprintf("%s_%s_v", key.CameraID, key.Stream)
 	streamID := key.CameraID
 	track := NewKeyframeTrack(cap, codec, trackID, streamID)
+
+	entry.Codec = codec
+	entry.Track = track
+	entry.owner = owner
+	entry.active = true
+	log.Printf("tracks: registered %s/%s video codec=%s (owner=%d)", key.CameraID, key.Stream, codec, owner)
+	return track, nil
+}
+
+// RegisterAudio attaches an audio track to the entry at the given key,
+// creating the entry if needed. codec must be one supported by the
+// MediaEngine (currently only "pcmu").
+func (r *TrackRegistry) RegisterAudio(key StreamKey, codec string, owner uint64) (*KeyframeTrack, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if codec != "pcmu" {
+		return nil, fmt.Errorf("unsupported audio codec %q", codec)
+	}
 
 	entry, ok := r.tracks[key]
 	if !ok {
 		entry = &TrackEntry{Key: key}
 		r.tracks[key] = entry
 	}
-	entry.Codec = codec
-	entry.Track = track
-	log.Printf("tracks: registered %s/%s video codec=%s", key.CameraID, key.Stream, codec)
-	return entry, nil
-}
 
-// RegisterAudio attaches an audio track to the entry at the given key,
-// creating the entry if needed. codec must be one supported by the
-// MediaEngine (currently only "pcmu").
-func (r *TrackRegistry) RegisterAudio(key StreamKey, codec string) (*TrackEntry, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if existing, ok := r.tracks[key]; ok && existing.AudioTrack != nil {
-		return existing, nil
+	if entry.AudioTrack != nil {
+		entry.AudioTrack.ResetForNewSource()
+		entry.owner = owner
+		log.Printf("tracks: re-registered %s/%s audio codec=%s (track reused, owner=%d)",
+			key.CameraID, key.Stream, codec, owner)
+		return entry.AudioTrack, nil
 	}
 
-	if codec != "pcmu" {
-		return nil, fmt.Errorf("unsupported audio codec %q", codec)
-	}
 	cap := webrtc.RTPCodecCapability{
 		MimeType:  webrtc.MimeTypePCMU,
 		ClockRate: 8000,
@@ -111,29 +164,41 @@ func (r *TrackRegistry) RegisterAudio(key StreamKey, codec string) (*TrackEntry,
 	streamID := key.CameraID
 	track := NewKeyframeTrack(cap, "pcmu", trackID, streamID)
 
-	entry, ok := r.tracks[key]
-	if !ok {
-		entry = &TrackEntry{Key: key}
-		r.tracks[key] = entry
-	}
 	entry.AudioCodec = codec
 	entry.AudioTrack = track
-	log.Printf("tracks: registered %s/%s audio codec=%s", key.CameraID, key.Stream, codec)
-	return entry, nil
+	entry.owner = owner
+	log.Printf("tracks: registered %s/%s audio codec=%s (owner=%d)", key.CameraID, key.Stream, codec, owner)
+	return track, nil
 }
 
-func (r *TrackRegistry) Get(key StreamKey) *TrackEntry {
+// Snapshot returns a copy of the entry at key, taken under the registry lock,
+// so callers (handleWebRTCOffer) never read fields concurrently mutated by
+// Register/RegisterAudio. ok is false when no active stream exists at key.
+func (r *TrackRegistry) Snapshot(key StreamKey) (TrackEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.tracks[key]
+	entry, ok := r.tracks[key]
+	if !ok || !entry.active {
+		return TrackEntry{}, false
+	}
+	return *entry, true
 }
 
-func (r *TrackRegistry) Unregister(key StreamKey) {
+// Unregister deactivates the entry at key if (and only if) it is still owned
+// by the given ingest connection. The tracks themselves are kept so bound
+// subscribers survive a stream restart.
+func (r *TrackRegistry) Unregister(key StreamKey, owner uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.tracks[key]; !ok {
+	entry, ok := r.tracks[key]
+	if !ok {
 		return
 	}
-	delete(r.tracks, key)
-	log.Printf("tracks: unregistered %s/%s", key.CameraID, key.Stream)
+	if entry.owner != owner {
+		log.Printf("tracks: skip unregister %s/%s — entry re-claimed by newer connection (owner=%d, caller=%d)",
+			key.CameraID, key.Stream, entry.owner, owner)
+		return
+	}
+	entry.active = false
+	log.Printf("tracks: deactivated %s/%s (owner=%d)", key.CameraID, key.Stream, owner)
 }

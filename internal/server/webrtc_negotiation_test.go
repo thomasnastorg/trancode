@@ -101,16 +101,18 @@ a=rtpmap:35 AV1/90000
 func TestNegotiateIOSOffer(t *testing.T) {
 	s := newTestServer()
 	key := StreamKey{CameraID: "cam-test", Stream: "sub"}
-	entry, err := s.tracks.Register(key, "h264")
-	if err != nil {
+	if _, err := s.tracks.Register(key, "h264", 1); err != nil {
 		t.Fatalf("register video: %v", err)
 	}
-	if _, err := s.tracks.RegisterAudio(key, "pcmu"); err != nil {
+	if _, err := s.tracks.RegisterAudio(key, "pcmu", 1); err != nil {
 		t.Fatalf("register audio: %v", err)
 	}
-	entry = s.tracks.Get(key)
+	entry, ok := s.tracks.Snapshot(key)
+	if !ok {
+		t.Fatal("Snapshot: entry not active after Register")
+	}
 
-	if err := negotiate(t, s, entry, iOSWebRTCOffer); err != nil {
+	if err := negotiate(t, s, &entry, iOSWebRTCOffer); err != nil {
 		t.Fatalf("negotiation failed: %v", err)
 	}
 }
@@ -127,33 +129,39 @@ func TestNegotiateLegacyBaselineOffer(t *testing.T) {
 
 	s := newTestServer()
 	key := StreamKey{CameraID: "cam-test", Stream: "sub"}
-	if _, err := s.tracks.Register(key, "h264"); err != nil {
+	if _, err := s.tracks.Register(key, "h264", 1); err != nil {
 		t.Fatalf("register video: %v", err)
 	}
-	if _, err := s.tracks.RegisterAudio(key, "pcmu"); err != nil {
+	if _, err := s.tracks.RegisterAudio(key, "pcmu", 1); err != nil {
 		t.Fatalf("register audio: %v", err)
 	}
-	entry := s.tracks.Get(key)
+	entry, ok := s.tracks.Snapshot(key)
+	if !ok {
+		t.Fatal("Snapshot: entry not active after Register")
+	}
 
-	if err := negotiate(t, s, entry, legacyOffer); err != nil {
+	if err := negotiate(t, s, &entry, legacyOffer); err != nil {
 		t.Fatalf("legacy negotiation failed: %v", err)
 	}
 }
 
-// TestNegotiateVP8TranscodedOffer locks down the H.265→VP8 transcoded path
-// (the codec choice used by ingest.go for H.265-sourced cameras).
-func TestNegotiateVP8TranscodedOffer(t *testing.T) {
+// TestNegotiateVP8Offer keeps coverage on the VP8 track wiring (legacy codec
+// path; the production transcoded path outputs H.264 since 65048bf).
+func TestNegotiateVP8Offer(t *testing.T) {
 	s := newTestServer()
 	key := StreamKey{CameraID: "cam-vp8", Stream: "main"}
-	if _, err := s.tracks.Register(key, "vp8"); err != nil {
+	if _, err := s.tracks.Register(key, "vp8", 1); err != nil {
 		t.Fatalf("register video: %v", err)
 	}
-	if _, err := s.tracks.RegisterAudio(key, "pcmu"); err != nil {
+	if _, err := s.tracks.RegisterAudio(key, "pcmu", 1); err != nil {
 		t.Fatalf("register audio: %v", err)
 	}
-	entry := s.tracks.Get(key)
+	entry, ok := s.tracks.Snapshot(key)
+	if !ok {
+		t.Fatal("Snapshot: entry not active after Register")
+	}
 
-	if err := negotiate(t, s, entry, iOSWebRTCOffer); err != nil {
+	if err := negotiate(t, s, &entry, iOSWebRTCOffer); err != nil {
 		t.Fatalf("vp8 negotiation failed: %v", err)
 	}
 }

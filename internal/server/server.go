@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/ice/v4"
@@ -33,6 +34,8 @@ type Server struct {
 	transcodeHeight  int
 	transcodeBitrate int
 	transcodeFPS     int
+
+	enableTestPages bool
 }
 
 type Config struct {
@@ -61,6 +64,11 @@ type Config struct {
 	// StorePath is the JSON file used to persist the camera registry across
 	// restarts. Empty disables persistence (cameras live only in memory).
 	StorePath string
+
+	// EnableTestPages serves the unauthenticated /test/ pages and /ws/echo
+	// debug endpoint. Dev only — never enable in production: the test pages
+	// embed admin actions and historically shipped a hard-coded token.
+	EnableTestPages bool
 }
 
 func New(cfg Config) (*Server, error) {
@@ -81,6 +89,7 @@ func New(cfg Config) (*Server, error) {
 		transcodeHeight:  cfg.TranscodeHeight,
 		transcodeBitrate: cfg.TranscodeBitrateKps,
 		transcodeFPS:     cfg.TranscodeFPS,
+		enableTestPages:  cfg.EnableTestPages,
 	}
 	if cfg.WebRTCUDPPort > 0 {
 		ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: int(cfg.WebRTCUDPPort)})
@@ -102,20 +111,40 @@ func (s *Server) Start() error {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/cameras/", s.authMiddleware(s.routeCameras))
 	mux.HandleFunc("/api/cameras", s.authMiddleware(s.routeCameras))
 	mux.HandleFunc("/api/webrtc/", s.handleWebRTCOffer)
 	mux.HandleFunc("/api/openapi.yaml", s.handleOpenAPISpec)
 	mux.HandleFunc("/ws/ingest", s.handleIngest)
-	mux.HandleFunc("/ws/echo", s.handleEcho)
-	mux.Handle("/test/", http.StripPrefix("/test/", http.FileServer(http.Dir("test"))))
+	if s.enableTestPages {
+		log.Printf("server: WARNING — unauthenticated /test/ pages and /ws/echo enabled (dev only)")
+		mux.HandleFunc("/ws/echo", s.handleEcho)
+		mux.Handle("/test/", http.StripPrefix("/test/", http.FileServer(http.Dir("test"))))
+	}
 
 	log.Printf("server starting on %s", s.addr)
 
-	if s.tlsCert != "" && s.tlsKey != "" {
-		return http.ListenAndServeTLS(s.addr, s.tlsCert, s.tlsKey, mux)
+	// Header/idle timeouts bound slowloris-style half-open connections.
+	// Read/Write stay 0: signaling requests legitimately hold the connection
+	// for several seconds (non-trickle ICE gathering) and WS connections are
+	// hijacked out of these timeouts anyway.
+	httpSrv := &http.Server{
+		Addr:              s.addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
-	return http.ListenAndServe(s.addr, mux)
+	if s.tlsCert != "" && s.tlsKey != "" {
+		return httpSrv.ListenAndServeTLS(s.tlsCert, s.tlsKey)
+	}
+	return httpSrv.ListenAndServe()
+}
+
+// handleHealth is the liveness probe used by the Docker healthcheck and the
+// deploy script. Unauthenticated by design; leaks nothing.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
