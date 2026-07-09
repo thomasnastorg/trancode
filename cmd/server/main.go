@@ -19,7 +19,7 @@ func main() {
 	outputDir := flag.String("output-dir", "", "directory for archived .h264/.h265 recordings; empty disables archival (default)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file")
 	tlsKey := flag.String("tls-key", "", "TLS key file")
-	webRTCPublicIPs := flag.String("webrtc-public-ips", "", "comma-separated 1:1 NAT IPs advertised in WebRTC ICE host candidates (e.g. 192.168.10.33)")
+	webRTCPublicIPs := flag.String("webrtc-public-ips", "", "comma-separated 1:1 NAT IPs advertised in WebRTC ICE host candidates (e.g. 192.168.30.7)")
 	webRTCUDPPort := flag.Uint("webrtc-udp-port", 60000, "single UDP port shared by all WebRTC PeerConnections (ICE-UDP mux); must be forwarded by the container host")
 	transcodeHeight := flag.Int("transcode-height", 540, "output height for H.265 transcoded streams (width auto from aspect)")
 	transcodeBitrate := flag.Int("transcode-bitrate-kbps", 1500, "target H.264 bitrate in kbps for transcoded streams")

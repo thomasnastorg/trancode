@@ -43,7 +43,7 @@ services:
       --token ${AUTH_TOKEN:?AUTH_TOKEN must be set in .env}
       --tls-cert /certs/cert.pem
       --tls-key /certs/key.pem
-      --webrtc-public-ips ${WEBRTC_PUBLIC_IPS:-192.168.10.33}
+      --webrtc-public-ips ${WEBRTC_PUBLIC_IPS:-192.168.30.7}
       --webrtc-udp-port 60000
       --transcode-height ${TRANSCODE_HEIGHT:-720}
       --transcode-bitrate-kbps ${TRANSCODE_BITRATE:-2500}

@@ -19,8 +19,6 @@ info:
 servers:
   - url: https://192.168.30.7:8443
     description: Production (LAN, certificat auto-signé)
-  - url: https://192.168.10.33:8443
-    description: Dev (LAN, certificat auto-signé)
   - url: https://localhost:8443
     description: Dev (sur le serveur lui-même)
 
